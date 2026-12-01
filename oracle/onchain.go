@@ -9,6 +9,7 @@ import (
 	"io"
 	"math/big"
 	normalHttp "net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -63,6 +64,12 @@ type EpochDuties struct {
 // Note that the cache is meant to store only one epoch's duties
 var ProposalDutyCache EpochDuties
 
+// How long a request to the consensus client may take
+const consensusRequestTimeout = 120 * time.Second
+
+// For the beacon API endpoints go-eth2-client has no call for
+var consensusHttpClient = &normalHttp.Client{Timeout: consensusRequestTimeout}
+
 type Onchain struct {
 	ConsensusClient *http.Service
 	ExecutionClient *ethclient.Client
@@ -73,6 +80,10 @@ type Onchain struct {
 	PoolAddress     string
 	ChainId         uint64
 	validators      map[phase0.ValidatorIndex]*v1.Validator
+
+	// As configured. ConsensusClient.Address() masks its path, query and
+	// password for logging, so it can't be used to call the node
+	consensusEndpoint string
 }
 
 func NewOnchain(cliCfg *config.CliConfig, updaterKey *ecdsa.PrivateKey) (*Onchain, error) {
@@ -92,7 +103,7 @@ func NewOnchain(cliCfg *config.CliConfig, updaterKey *ecdsa.PrivateKey) (*Onchai
 
 	// Dial the consensus client
 	client, err := http.New(context.Background(),
-		http.WithTimeout(120*time.Second),
+		http.WithTimeout(consensusRequestTimeout),
 		http.WithAddress(cliCfg.ConsensusEndpoint),
 		http.WithLogLevel(zerolog.WarnLevel),
 	)
@@ -163,7 +174,35 @@ func NewOnchain(cliCfg *config.CliConfig, updaterKey *ecdsa.PrivateKey) (*Onchai
 		ChainId:         uint64(chainId.Int64()),
 		updaterKey:      updaterKey,
 		UpdaterAddress:  updaterAddress,
+
+		consensusEndpoint: cliCfg.ConsensusEndpoint,
 	}, nil
+}
+
+// Returns the URL of the given beacon API path on the configured consensus
+// endpoint, keeping its own path, query and credentials, as go-eth2-client does
+func consensusApiUrl(consensusEndpoint string, path string) (string, error) {
+	if !strings.HasPrefix(consensusEndpoint, "http") {
+		consensusEndpoint = "http://" + consensusEndpoint
+	}
+	base, err := url.Parse(consensusEndpoint)
+	if err != nil {
+		// The parse error would print the endpoint, credentials included
+		return "", errors.New("invalid consensus endpoint")
+	}
+	base.Path = strings.TrimSuffix(base.Path, "/") + path
+	return base.String(), nil
+}
+
+// Sends a request built from consensusApiUrl. A failure is returned without
+// the URL, which may hold credentials in its query
+func doConsensusRequest(req *normalHttp.Request) (*normalHttp.Response, error) {
+	resp, err := consensusHttpClient.Do(req)
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return nil, fmt.Errorf("%s %s: %w", urlErr.Op, req.URL.Path, urlErr.Err)
+	}
+	return resp, err
 }
 
 func (o *Onchain) AreNodesInSync(opts ...retry.Option) (bool, error) {
@@ -2076,16 +2115,19 @@ func (o *Onchain) GetPendingConsolidations(stateID string, opts ...retry.Option)
 		err            error
 	)
 
-	err = retry.Do(func() error {
-		url := fmt.Sprintf("%s/eth/v1/beacon/states/%s/pending_consolidations", o.ConsensusClient.Address(), stateID)
+	endpoint, err := consensusApiUrl(o.consensusEndpoint, fmt.Sprintf("/eth/v1/beacon/states/%s/pending_consolidations", stateID))
+	if err != nil {
+		return nil, err
+	}
 
-		req, reqErr := normalHttp.NewRequest(normalHttp.MethodGet, url, nil)
+	err = retry.Do(func() error {
+		req, reqErr := normalHttp.NewRequest(normalHttp.MethodGet, endpoint, nil)
 		if reqErr != nil {
 			return fmt.Errorf("creating request failed: %w", reqErr)
 		}
 		req.Header.Set("Accept", "application/json")
 
-		resp, httpErr := normalHttp.DefaultClient.Do(req)
+		resp, httpErr := doConsensusRequest(req)
 		if httpErr != nil {
 			log.Warn("Failed attempt to call pending consolidations endpoint: ", httpErr.Error(), " Retrying...")
 			return fmt.Errorf("HTTP request failed: %w", httpErr)
