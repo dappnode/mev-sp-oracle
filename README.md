@@ -49,6 +49,7 @@ From the Gloas fork on, the execution payload is no longer part of the beacon bl
 
 * Run a consensus client release that supports Gloas and serves `/eth/v1/beacon/execution_payload_envelopes/{block_id}` and `/eth/v1/beacon/states/{state_id}/builder_pending_payments`, for past slots too.
 * Keep running both nodes as archive nodes, as before: the oracle reads past beacon states and the pool balance at past execution blocks.
+* Serve `/eth/v2/debug/beacon/states/{state_id}` for past states. When the payload of a bid paying the pool was withheld, whether the protocol pays it depends on the total active balance, so the oracle fetches all active validators at the state the protocol decided it on, the last slot of the epoch after the bid's one. go-eth2-client does that by downloading the whole beacon state from that endpoint, which is large: hundreds of MB on mainnet.
 
 The oracle knows on which slot each chain forks. At startup it compares that slot with `GLOAS_FORK_EPOCH` from the consensus client's `/eth/v1/config/spec`, and refuses to start if they disagree, or if the client schedules a fork the oracle does not know about. If the client does not schedule it yet, the oracle warns while the fork is ahead, so the client can be upgraded in time.
 
