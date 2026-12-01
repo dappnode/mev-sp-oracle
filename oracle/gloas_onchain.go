@@ -252,3 +252,66 @@ func totalActiveBalance(validators map[phase0.ValidatorIndex]*v1.Validator) phas
 	}
 	return total
 }
+
+// Checks at startup that the beacon node and the oracle agree on when Gloas
+// forks, see checkGloasForkSchedule. Returns an error if the oracle must not
+// run. The per block check in SetConsensusBlock still applies on top.
+func (o *Onchain) CheckGloasForkSchedule(opts ...retry.Option) error {
+	var nodeSpec *api.Response[map[string]any]
+	err := retry.Do(func() error {
+		var err error
+		nodeSpec, err = o.ConsensusClient.Spec(context.Background(), &api.SpecOpts{})
+		if err != nil {
+			log.Warn("Failed attempt to fetch the beacon node spec: ", err.Error(), " Retrying...")
+		}
+		return err
+	}, o.GetRetryOpts(opts)...)
+	if err != nil {
+		return errors.Wrap(err, "could not fetch the beacon node spec")
+	}
+
+	nodeForkEpoch, nodeKnowsFork, err := gloasForkEpochFromSpec(nodeSpec.Data)
+	if err != nil {
+		return err
+	}
+
+	finalized, err := o.FinalizedBeaconBlockHeader(opts...)
+	if err != nil {
+		return errors.Wrap(err, "could not get finalized beacon block header")
+	}
+	finalizedSlot := uint64(finalized.Header.Message.Slot)
+
+	warning, err := checkGloasForkSchedule(o.ChainId, nodeForkEpoch, nodeKnowsFork, finalizedSlot)
+	if err != nil {
+		return err
+	}
+	forkSlot, configured := GloasForkSlot[o.ChainId]
+	fields := log.Fields{
+		"ChainId":             o.ChainId,
+		"GloasForkSlot":       forkSlot,
+		"GloasForkConfigured": configured,
+		"NodeGloasForkEpoch":  nodeForkEpoch,
+		"NodeKnowsGloas":      nodeKnowsFork,
+		"FinalizedSlot":       finalizedSlot,
+	}
+	if warning != "" {
+		log.WithFields(fields).Warn(warning)
+	} else {
+		log.WithFields(fields).Info("Beacon node and oracle agree on the Gloas fork")
+	}
+	return nil
+}
+
+// Returns GLOAS_FORK_EPOCH from the spec the beacon node serves, and false if
+// it has none, as a release that predates Gloas
+func gloasForkEpochFromSpec(nodeSpec map[string]any) (uint64, bool, error) {
+	value, found := nodeSpec["GLOAS_FORK_EPOCH"]
+	if !found {
+		return 0, false, nil
+	}
+	epoch, ok := value.(uint64)
+	if !ok {
+		return 0, false, errors.New(fmt.Sprintf("unexpected GLOAS_FORK_EPOCH in the beacon node spec: %v (%T)", value, value))
+	}
+	return epoch, true, nil
+}

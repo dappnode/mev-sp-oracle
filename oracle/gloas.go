@@ -31,6 +31,52 @@ var GloasForkSlot = map[uint64]uint64{
 	HoodiChainId: 4595712,
 }
 
+// FAR_FUTURE_EPOCH, the GLOAS_FORK_EPOCH of a beacon node whose release knows
+// the fork but has no date for it on its chain
+const farFutureEpoch = ^uint64(0)
+
+// Compares the Gloas fork slot configured for the chain with the fork epoch
+// the beacon node reports in /eth/v1/config/spec. nodeKnowsFork is false when
+// the node has no GLOAS_FORK_EPOCH at all, which is treated like a far future
+// one. Returns an error when the oracle must not run, or a warning to log when
+// it can but the node has to be upgraded before the fork.
+func checkGloasForkSchedule(chainId uint64, nodeForkEpoch uint64, nodeKnowsFork bool,
+	finalizedSlot uint64) (string, error) {
+
+	forkSlot, configured := GloasForkSlot[chainId]
+	nodeScheduled := nodeKnowsFork && nodeForkEpoch != farFutureEpoch
+
+	switch {
+	case nodeScheduled && configured:
+		// Compared as epochs, an epoch close to far future would overflow as a slot
+		if forkSlot%constants.SlotsInEpoch != 0 || forkSlot/constants.SlotsInEpoch != nodeForkEpoch {
+			return "", errors.New(fmt.Sprintf("the beacon node has the Gloas fork at epoch %d but the oracle has "+
+				"it at slot %d (epoch %d) on chain %d. One of them is wrong, fix it before running",
+				nodeForkEpoch, forkSlot, forkSlot/constants.SlotsInEpoch, chainId))
+		}
+		return "", nil
+
+	case nodeScheduled && !configured:
+		return "", errors.New(fmt.Sprintf("the beacon node has the Gloas fork at epoch %d but the oracle has "+
+			"no Gloas fork slot for chain %d. Add the fork slot to GloasForkSlot before running",
+			nodeForkEpoch, chainId))
+
+	case !nodeScheduled && configured:
+		// Before the fork the node can still serve every slot the oracle needs,
+		// but not once it is reached
+		if forkSlot > finalizedSlot {
+			return fmt.Sprintf("the oracle has the Gloas fork at slot %d (epoch %d) on chain %d but the beacon node "+
+				"does not schedule it yet. Upgrade the beacon node before the fork",
+				forkSlot, forkSlot/constants.SlotsInEpoch, chainId), nil
+		}
+		return "", errors.New(fmt.Sprintf("the oracle has the Gloas fork at slot %d (epoch %d) on chain %d, "+
+			"already finalized at slot %d, but the beacon node does not schedule it. Either the beacon node is "+
+			"outdated or on another chain, or the fork slot is wrong", forkSlot, forkSlot/constants.SlotsInEpoch,
+			chainId, finalizedSlot))
+	}
+	return "", nil
+}
+
 // Whether the slot belongs to the Gloas fork on the given chain
 func IsGloasSlot(chainId uint64, slot uint64) bool {
 	forkSlot, found := GloasForkSlot[chainId]

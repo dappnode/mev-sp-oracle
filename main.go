@@ -98,6 +98,12 @@ func main() {
 		log.Fatal("Could not create new onchain object: ", err)
 	}
 
+	// The oracle and the beacon node must agree on when Gloas forks
+	err = onchain.CheckGloasForkSchedule()
+	if err != nil {
+		log.Fatal("Gloas fork check failed: ", err)
+	}
+
 	if !cliCfg.DryRun {
 		log.Info("Checking if configured address ", updaterAddress.String(), " is whitelisted to update the contract")
 		isWhitelisted, err := onchain.IsAddressWhitelisted(updaterAddress)

@@ -346,3 +346,69 @@ func Test_IsExecutionPayloadIncluded(t *testing.T) {
 		require.ErrorContains(t, err, "not a Gloas one")
 	})
 }
+
+func Test_CheckGloasForkSchedule(t *testing.T) {
+	forkEpoch := testGloasSlot / 32
+
+	tests := []struct {
+		name          string
+		chainId       uint64
+		nodeForkEpoch uint64
+		nodeKnowsFork bool
+		finalizedSlot uint64
+		warns         bool
+		fails         string
+	}{
+		{"both agree", HoodiChainId, forkEpoch, true, testGloasSlot - 1000, false, ""},
+		{"both agree, after the fork", HoodiChainId, forkEpoch, true, testGloasSlot + 1000, false, ""},
+		{"node has another epoch", HoodiChainId, forkEpoch + 1, true, testGloasSlot - 1000, false, "One of them is wrong"},
+		{"node has an earlier epoch", HoodiChainId, forkEpoch - 1, true, testGloasSlot - 1000, false, "One of them is wrong"},
+		{"node has a fork the oracle lacks", MainnetChainId, 500_000, true, 13_000_000, false, "Add the fork slot"},
+		{"node schedules epoch 0 the oracle lacks", MainnetChainId, 0, true, 13_000_000, false, "Add the fork slot"},
+		{"neither schedules it", MainnetChainId, farFutureEpoch, true, 13_000_000, false, ""},
+		{"node predates Gloas, chain without it", MainnetChainId, 0, false, 13_000_000, false, ""},
+		{"node not scheduled yet, fork ahead", HoodiChainId, farFutureEpoch, true, testGloasSlot - 1, true, ""},
+		{"node predates Gloas, fork ahead", HoodiChainId, 0, false, testGloasSlot - 1000, true, ""},
+		{"node not scheduled, fork finalized", HoodiChainId, farFutureEpoch, true, testGloasSlot, false, "does not schedule it"},
+		{"node predates Gloas, fork finalized", HoodiChainId, 0, false, testGloasSlot + 1000, false, "does not schedule it"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			warning, err := checkGloasForkSchedule(test.chainId, test.nodeForkEpoch, test.nodeKnowsFork, test.finalizedSlot)
+			if test.fails != "" {
+				require.ErrorContains(t, err, test.fails)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, test.warns, warning != "", warning)
+		})
+	}
+
+	t.Run("fork slot not at an epoch start", func(t *testing.T) {
+		previous := GloasForkSlot[HoodiChainId]
+		defer func() { GloasForkSlot[HoodiChainId] = previous }()
+		GloasForkSlot[HoodiChainId] = previous + 1
+		_, err := checkGloasForkSchedule(HoodiChainId, forkEpoch, true, 0)
+		require.ErrorContains(t, err, "One of them is wrong")
+	})
+}
+
+func Test_GloasForkEpochFromSpec(t *testing.T) {
+	// go-eth2-client parses numbers in the spec as uint64
+	epoch, known, err := gloasForkEpochFromSpec(map[string]any{"GLOAS_FORK_EPOCH": uint64(143616)})
+	require.NoError(t, err)
+	require.True(t, known)
+	require.Equal(t, uint64(143616), epoch)
+
+	epoch, known, err = gloasForkEpochFromSpec(map[string]any{"GLOAS_FORK_EPOCH": farFutureEpoch})
+	require.NoError(t, err)
+	require.True(t, known)
+	require.Equal(t, farFutureEpoch, epoch)
+
+	_, known, err = gloasForkEpochFromSpec(map[string]any{"FULU_FORK_EPOCH": uint64(50688)})
+	require.NoError(t, err)
+	require.False(t, known)
+
+	_, _, err = gloasForkEpochFromSpec(map[string]any{"GLOAS_FORK_EPOCH": "soon"})
+	require.ErrorContains(t, err, "unexpected GLOAS_FORK_EPOCH")
+}
