@@ -14,6 +14,7 @@ import (
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/dappnode/mev-sp-oracle/config"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
 )
@@ -543,4 +544,44 @@ func isInSlice(element uint64, slice []uint64) bool {
 		}
 	}
 	return false
+}
+
+func Test_IsNotFoundError(t *testing.T) {
+	tests := []struct {
+		name     string
+		err      error
+		notFound bool
+	}{
+		{
+			name:     "block not found",
+			err:      &eth2.Error{Method: "GET", StatusCode: 404, Endpoint: "/eth/v2/beacon/blocks/7408169", Data: []byte(`{"code":404,"message":"NOT_FOUND: beacon block at slot 7408169"}`)},
+			notFound: true,
+		},
+		{
+			name:     "block not found, wrapped",
+			err:      fmt.Errorf("fetch block: %w", &eth2.Error{Method: "GET", StatusCode: 404}),
+			notFound: true,
+		},
+		{
+			// The slot number contains "404", which the status check must not be fooled by
+			name:     "server error at a slot whose number contains 404",
+			err:      &eth2.Error{Method: "GET", StatusCode: 500, Endpoint: "/eth/v2/beacon/blocks/4540412", Data: []byte(`{"code":500,"message":"Internal error at slot 4540412"}`)},
+			notFound: false,
+		},
+		{
+			name:     "unrelated error whose text contains 404",
+			err:      errors.New("dial tcp 10.0.0.1:4040: connection refused, request id 404"),
+			notFound: false,
+		},
+		{
+			name:     "timeout",
+			err:      context.DeadlineExceeded,
+			notFound: false,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			require.Equal(t, test.notFound, isNotFoundError(test.err))
+		})
+	}
 }

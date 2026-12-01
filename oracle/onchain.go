@@ -227,7 +227,7 @@ func (o *Onchain) GetConsensusBlockAtSlot(slot uint64, opts ...retry.Option) (*s
 			// Its not possible to detect if the block was missed or if the block doesn't exist in the chain
 			// GET failed with status 404: {"code":404,"message":"NOT_FOUND: beacon block at slot 7408169","stacktraces":[]}
 			// To keep compatibility after go-eth2-client changes, we consider that a missed block is nil
-			if strings.Contains(err.Error(), "404") {
+			if isNotFoundError(err) {
 				signedBeaconBlock = &api.Response[*spec.VersionedSignedBeaconBlock]{
 					Data: nil,
 				}
@@ -243,6 +243,16 @@ func (o *Onchain) GetConsensusBlockAtSlot(slot uint64, opts ...retry.Option) (*s
 		return nil, errors.New("Could not fetch block at slot " + slotStr + ": " + err.Error())
 	}
 	return signedBeaconBlock.Data, err
+}
+
+// Whether the beacon node answered with HTTP status 404, which for a block
+// means there is none at that slot. The status is read from the error itself,
+// not from its text: a slot number like 4540412 or an unrelated error body can
+// contain "404", and taking those for a missed slot would count a missed
+// proposal that never happened
+func isNotFoundError(err error) bool {
+	var apiErr *api.Error
+	return errors.As(err, &apiErr) && apiErr.StatusCode == normalHttp.StatusNotFound
 }
 
 // Gets active validators by asking the chain. It does not get current Onchain object validators
