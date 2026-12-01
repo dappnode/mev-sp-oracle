@@ -5,10 +5,12 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	v1 "github.com/attestantio/go-eth2-client/api/v1"
 	"github.com/attestantio/go-eth2-client/spec/gloas"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
+	"github.com/avast/retry-go/v4"
 	"github.com/dappnode/mev-sp-oracle/constants"
 	"github.com/stretchr/testify/require"
 )
@@ -189,6 +191,44 @@ func Test_FetchBuilderPendingPayments(t *testing.T) {
 
 	_, err = fetchBuilderPendingPayments(server.URL, "1")
 	require.ErrorContains(t, err, "non-200 response: 404")
+}
+
+// The request goes to the configured endpoint, path and query included, not to
+// the masked address go-eth2-client keeps for logging
+func Test_GetBuilderPendingPayments_UsesConfiguredEndpoint(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/beacon/eth/v1/beacon/states/7/builder_pending_payments" || r.URL.Query().Get("apikey") != "secret" {
+			http.Error(w, "wrong url "+r.URL.String(), http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"weight":"1","withdrawal":{"fee_recipient":"0x0000000000000000000000000000000000000000","amount":"2","builder_index":"3"},"proposer_index":"4"}]}`))
+	}))
+	defer server.Close()
+
+	onchain := &Onchain{consensusEndpoint: server.URL + "/beacon?apikey=secret"}
+	payments, err := onchain.GetBuilderPendingPayments("7", retry.Attempts(1))
+	require.NoError(t, err)
+	require.Len(t, payments, 1)
+	require.Equal(t, phase0.Gwei(2), payments[0].Withdrawal.Amount)
+}
+
+// A node that stops answering fails the request instead of hanging the oracle
+func Test_GetBuilderPendingPayments_TimesOut(t *testing.T) {
+	stall := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-stall
+	}))
+	defer server.Close()
+	defer close(stall)
+
+	previous := consensusHttpClient
+	consensusHttpClient = &http.Client{Timeout: 100 * time.Millisecond}
+	defer func() { consensusHttpClient = previous }()
+
+	onchain := &Onchain{consensusEndpoint: server.URL + "?apikey=secret"}
+	_, err := onchain.GetBuilderPendingPayments("7", retry.Attempts(1))
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "secret")
 }
 
 func Test_TotalActiveBalance(t *testing.T) {

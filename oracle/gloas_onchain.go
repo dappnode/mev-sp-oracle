@@ -172,7 +172,7 @@ func (o *Onchain) GetBuilderPendingPayments(stateID string, opts ...retry.Option
 	var payments []*gloas.BuilderPendingPayment
 	err := retry.Do(func() error {
 		var err error
-		payments, err = fetchBuilderPendingPayments(o.ConsensusClient.Address(), stateID)
+		payments, err = fetchBuilderPendingPayments(o.consensusEndpoint, stateID)
 		if err != nil {
 			log.Warn("Failed attempt to fetch builder pending payments at state ", stateID, ": ", err.Error(), " Retrying...")
 		}
@@ -185,15 +185,19 @@ func (o *Onchain) GetBuilderPendingPayments(stateID string, opts ...retry.Option
 	return payments, nil
 }
 
-func fetchBuilderPendingPayments(beaconNodeUrl string, stateID string) ([]*gloas.BuilderPendingPayment, error) {
-	url := fmt.Sprintf("%s/eth/v1/beacon/states/%s/builder_pending_payments", beaconNodeUrl, stateID)
-	req, err := http.NewRequest(http.MethodGet, url, nil)
+// consensusEndpoint is the configured one, see consensusApiUrl
+func fetchBuilderPendingPayments(consensusEndpoint string, stateID string) ([]*gloas.BuilderPendingPayment, error) {
+	endpoint, err := consensusApiUrl(consensusEndpoint, fmt.Sprintf("/eth/v1/beacon/states/%s/builder_pending_payments", stateID))
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, errors.Wrap(err, "could not create request")
 	}
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := doConsensusRequest(req)
 	if err != nil {
 		return nil, errors.Wrap(err, "request failed")
 	}
