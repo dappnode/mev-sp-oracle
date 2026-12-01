@@ -272,20 +272,33 @@ func (b *FullBlock) bidPaysAnotherAddress(poolAddress string) bool {
 	return bid.Value > 0 && !utils.Equals(bid.FeeRecipient.String(), poolAddress)
 }
 
-// Returns the tips the payload sent to the pool as its fee recipient when the
-// bid paid another address, zero otherwise. They are no reward of the proposal
-// but they are in the pool, so they are shared as a donation. A payment to the
-// pool with an event in such a payload is shared as a donation too, see
-// GetDonations
+// Returns the tips the payload sent to the pool as its fee recipient that are
+// not part of the proposal's reward, zero otherwise. They are in the pool, so
+// they are shared as a donation, see handleTipDonation.
+//
+// Whenever the payload's fee recipient is the pool, its tips reach the pool and
+// must be allocated exactly once. They are the proposal's reward only when it
+// is a correct one of type VanilaBlock. In any other case they are donated: the
+// bid paid another address, or the payload's last tx looks like a MEV payment
+// so its reward is that tx (which then comes with its own event, allocated
+// either as the reward or as a donation, see GetDonations) and leaves the tips
+// out. A tx's value is never part of its tips, so nothing is counted twice.
+// Only from Gloas: before it the reward is calculated as it always was
 func (b *FullBlock) GetDonatedTips(poolAddress string) *big.Int {
-	if !b.bidPaysAnotherAddress(poolAddress) || !b.HasExecutionPayload() {
+	if !b.IsGloas() || !b.HasExecutionPayload() || !utils.Equals(b.GetFeeRecipient(), poolAddress) {
 		return big.NewInt(0)
 	}
-	reward, sent, rewardType := b.GetSentRewardAndType(poolAddress, false)
-	if !sent || rewardType != VanilaBlock {
+	// With the pool as fee recipient, whether the proposer is subscribed makes
+	// no difference to the proposal
+	proposal := b.gloasProposal(poolAddress, false)
+	if proposal.correctFeeRecipient && proposal.rewardType == VanilaBlock {
 		return big.NewInt(0)
 	}
-	return reward
+	tips, err := b.GetProposerTip()
+	if err != nil {
+		log.Fatal("could not get proposer tip: ", err)
+	}
+	return tips
 }
 
 // Records the payment the bid promised to the pool, and whether the protocol

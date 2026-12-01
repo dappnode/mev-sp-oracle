@@ -578,3 +578,140 @@ func Test_AdvanceStateToNextSlot_BidPayingAnotherAddress(t *testing.T) {
 		require.NoError(t, oracle.RunOnchainReconciliation(executionPayment, nil))
 	})
 }
+
+// Ends the payload with a tx from a whitelisted builder address paying value to
+// the given address, which MevRewardInWei takes for a MEV payment. If it pays
+// the pool, the pool emits its EtherReceived event
+func withWhitelistedLastTx(t *testing.T, fullBlock *FullBlock, to string, value *big.Int) {
+	t.Helper()
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	previous := WhitelistedBuilders[HoodiChainId]
+	WhitelistedBuilders[HoodiChainId] = []string{sender.Hex()}
+	t.Cleanup(func() { WhitelistedBuilders[HoodiChainId] = previous })
+
+	chainId := new(big.Int).SetUint64(HoodiChainId)
+	recipient := common.HexToAddress(to)
+	tx, err := types.SignNewTx(key, types.LatestSignerForChainID(chainId), &types.DynamicFeeTx{
+		ChainID: chainId, GasTipCap: big.NewInt(1_000_000_000), GasFeeCap: big.NewInt(20_000_000_000), Gas: 21000, To: &recipient, Value: value,
+	})
+	require.NoError(t, err)
+	raw, err := tx.MarshalBinary()
+	require.NoError(t, err)
+	fullBlock.ExecutionPayload.Transactions = append(fullBlock.ExecutionPayload.Transactions, raw)
+	fullBlock.ExecutionReceipts = append(fullBlock.ExecutionReceipts, &types.Receipt{TxHash: tx.Hash(), GasUsed: 21000})
+	if utils.Equals(to, testPoolAddress) {
+		fullBlock.Events.EtherReceived = append(fullBlock.Events.EtherReceived, &contract.ContractEtherReceived{
+			Sender: sender, DonationAmount: new(big.Int).Set(value),
+			Raw: types.Log{Address: recipient, TxHash: tx.Hash(), BlockNumber: 5000},
+		})
+	}
+}
+
+// From Gloas, whenever the payload's fee recipient is the pool, its tips reach
+// the pool and are allocated exactly once, also when its last tx looks like a
+// MEV payment. Any payment with an event is allocated once too
+func Test_AdvanceStateToNextSlot_TipsToThePoolWithAMevShapedLastTx(t *testing.T) {
+	withdrawalAddress := "0x1111111111111111111111111111111111111111"
+	elsewhere := "0x5555555555555555555555555555555555555555"
+	mevValue := big.NewInt(2_000_000_000_000_000)
+	bidValueWei := utils.GweiToWei(testBidValueGwei)
+
+	// Liabilities of a fresh oracle, ie everything it shared
+	shared := func(oracle *Oracle) *big.Int {
+		total := new(big.Int).Set(oracle.state.PoolAccumulatedFees)
+		for _, validator := range oracle.state.Validators {
+			total.Add(total, validator.PendingRewardsWei)
+			total.Add(total, validator.AccumulatedRewardsWei)
+		}
+		return total
+	}
+
+	tests := []struct {
+		name           string
+		selfBuilt      bool
+		bidFeeRecip    string
+		lastTxTo       string
+		blockType      BlockType
+		eventDonations int
+		tipsDonated    bool
+	}{
+		{"bid pays another address, last tx elsewhere", false, testBuilderAddress, elsewhere, WrongFeeRecipient, 0, true},
+		{"bid pays another address, last tx to the pool", false, testBuilderAddress, testPoolAddress, WrongFeeRecipient, 1, true},
+		{"bid pays the pool, last tx elsewhere", false, testPoolAddress, elsewhere, OkPoolProposal, 0, true},
+		{"bid pays the pool, last tx to the pool", false, testPoolAddress, testPoolAddress, OkPoolProposal, 0, true},
+		// No double count: the tips are the proposal's reward, and only that
+		{"bid pays the pool, no MEV shaped tx", false, testPoolAddress, "", OkPoolProposal, 0, false},
+		// Judged as before Gloas: a MEV shaped last tx paying elsewhere is a
+		// wrong fee recipient. Only the allocation of the tips changes
+		{"self-built, last tx elsewhere", true, testPoolAddress, elsewhere, WrongFeeRecipient, 0, true},
+		{"self-built, last tx to the pool", true, testPoolAddress, testPoolAddress, OkPoolProposal, 0, true},
+		{"self-built, no MEV shaped tx", true, testPoolAddress, "", OkPoolProposal, 0, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oracle := gloasTestOracle(t)
+			oracle.addSubscription(uint64(testProposer), withdrawalAddress, "0x")
+			oracle.addSubscription(1, withdrawalAddress, "0x")
+
+			scenario := gloasScenario{builder: 42, bidValueGwei: testBidValueGwei, bidFeeRecipient: tt.bidFeeRecip, included: true,
+				payloadFeeRecipient: testPoolAddress, tipsToPayloadFeeRec: true}
+			bidPaidWei := bidValueWei
+			if tt.selfBuilt {
+				scenario.builder, scenario.bidValueGwei = gloas.BuilderIndexSelfBuild, 0
+				bidPaidWei = big.NewInt(0)
+			}
+			fullBlock := scenario.block(t)
+			// What reached the pool in this block: the tips, and the last tx if it
+			// paid the pool. A bid paying the pool arrives later
+			poolReceived := big.NewInt(0)
+			if tt.lastTxTo != "" {
+				withWhitelistedLastTx(t, fullBlock, tt.lastTxTo, mevValue)
+				if tt.lastTxTo == testPoolAddress {
+					poolReceived.Add(poolReceived, mevValue)
+				}
+			}
+			tips := tipsOf(t, fullBlock)
+			poolReceived.Add(poolReceived, tips)
+
+			_, err := oracle.AdvanceStateToNextSlot(fullBlock)
+			require.NoError(t, err)
+
+			require.Len(t, oracle.state.Donations, tt.eventDonations)
+			if tt.tipsDonated {
+				require.Len(t, oracle.state.TipDonations, 1)
+				require.Equal(t, tips, oracle.state.TipDonations[0].AmountWei)
+			} else {
+				require.Empty(t, oracle.state.TipDonations)
+			}
+
+			// Everything that reached the pool, and the bid if it paid the pool,
+			// is shared exactly once
+			expected := new(big.Int).Set(poolReceived)
+			if tt.blockType == OkPoolProposal {
+				expected.Add(expected, bidPaidWei)
+				require.Len(t, oracle.state.ProposedBlocks, 1)
+			} else {
+				require.Equal(t, Banned, oracle.state.Validators[uint64(testProposer)].ValidatorStatus)
+			}
+			require.Equal(t, expected, shared(oracle))
+
+			require.NoError(t, oracle.RunOffchainReconciliation())
+			require.NoError(t, oracle.RunOnchainReconciliation(poolReceived, nil))
+		})
+	}
+}
+
+// Before Gloas the reward is calculated as it always was: no tips are donated,
+// even for a block paying the pool its tips
+func Test_GetDonatedTips_BeforeGloas(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	txs := txsOfEveryType(t, key, MainnetChainId)
+	fullBlock := blockWithReceipts(t, txs, 7_000_000_000, sumGasUsed(txs))
+	fullBlock.ConsensusBlock.Fulu.Message.Body.ExecutionPayload.FeeRecipient = executionAddress(testPoolAddress)
+
+	require.Positive(t, tipsOf(t, fullBlock).Sign())
+	require.Zero(t, fullBlock.GetDonatedTips(testPoolAddress).Sign())
+}

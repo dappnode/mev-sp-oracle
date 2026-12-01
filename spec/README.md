@@ -162,6 +162,8 @@ A Gloas slot is processed once the last slot of the epoch after it is finalized,
 | Bid of value above 0 paying another address | `ProposalWrongFee`, so a ban, whatever its payload sent to the pool. An unsubscribed proposer is not subscribed | None. Anything its payload sent to the pool is shared as a `Donation` |
 | Nothing proposed | `ProposalMissed` | None |
 
+When the pool is the fee recipient of a payload, its tips always reach the pool. They are the proposal's reward when it is a correct `VanilaBlock` one, and are shared as a `Donation` otherwise, eg when the bid paid another address or the payload's last tx is taken for a MEV payment.
+
 A bid value paid to the pool is credited in the slot of the bid, and stays in flight until its withdrawal reaches the pool: in flight payments count as pool assets in the onchain reconciliation. A builder withdrawal to the pool that pays no credited payment, eg the balance of an exiting builder whose execution address is the pool, is a `Donation`, unless it matches a payment the oracle judged unpaid in the 256 slots before, in which case the oracle stops.
 
 ## Merkle trees and proofs
