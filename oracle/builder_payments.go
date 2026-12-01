@@ -155,9 +155,13 @@ func (or *Oracle) handleBuilderWithdrawalDonations(donations []*BuilderWithdrawa
 // from its slot. Had it been paid after all, the protocol would have queued its
 // withdrawal at the next beacon block if its payload was included, or at the
 // end of the epoch after its own if withheld. Queued builder withdrawals come
-// first in every execution payload, up to 15 each, and at most one is queued
-// per slot, so the queue only lags while payloads are missing: such a payment
-// arrives within about two epochs plus any run of empty slots.
+// first in every execution payload, up to 15 each. Each slot's bid is paid at
+// most once, so on average at most one withdrawal is queued per slot, but they
+// can come in bursts: an epoch transition can queue up to 32 withheld payments
+// at once, on top of the one the next beacon block settles. Such a burst
+// drains in three full payloads, so the queue only lags for long while most
+// payloads are missing: the payment arrives within about two epochs plus a few
+// slots, plus any run of empty slots.
 //
 // Eight epochs leaves six of margin over that, twice the late payment warning.
 // A longer window would mostly catch other withdrawals of the same builder and
