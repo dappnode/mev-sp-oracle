@@ -144,6 +144,25 @@ calculate_val_rewards_and_fee(700, 751283351135293312, 1959)
 calculate_val_rewards_and_fee(9999, 99999999999999, 99999)
 ```
 
+## Gloas (Glamsterdam)
+
+From the Gloas fork on (EIP-7732), the beacon block carries a builder's bid instead of the execution payload, and the builder publishes the payload a few seconds later. A slot can then be full (its payload is part of the chain), empty (only its beacon block is) or missed. The bid's `value` is a payment to its `fee_recipient` that the protocol takes from the builder's deposit, if it pays it at all: it does when the next beacon block builds on the payload, unless the proposer was slashed before, and when the payload is withheld only if the beacon block got enough votes in its own slot. That payment reaches the pool as a withdrawal in a later execution payload, without any event.
+
+A Gloas slot is processed once the last slot of the epoch after it is finalized, when all of the above is decided. The proposer is accountable for its choice of bid, or for its fee recipient when it built its own payload, not for what the builder failed to do:
+
+| Proposal | Action | Reward |
+| -------- | ------ | ------ |
+| Own payload, included | As before Gloas: `ProposalOk` if its fee recipient is the pool, `ProposalWrongFee` otherwise | Tips or MEV payment, as before Gloas |
+| Own payload, withheld | `ProposalMissed` | None |
+| Bid paying the pool, paid by the protocol | `ProposalOk` | Bid value, plus anything its payload sent to the pool |
+| Bid paying the pool, included, payment cancelled | `ProposalOk` | Anything its payload sent to the pool, maybe none |
+| Bid paying the pool, withheld, not paid | `ProposalMissed` | None |
+| Bid of value 0 with the pool as fee recipient, eg a trusted bid paid with a tx in the payload | `ProposalOk` if included, `ProposalMissed` if withheld | What the payload sent to the pool, maybe none |
+| Bid paying another address | `ProposalWrongFee`, so a ban, unless its payload still sent ETH to the pool: then `ProposalOk` with that | None |
+| Nothing proposed | `ProposalMissed` | None |
+
+A bid value paid to the pool is credited in the slot of the bid, and stays in flight until its withdrawal reaches the pool: in flight payments count as pool assets in the onchain reconciliation. A builder withdrawal to the pool that pays no credited payment, eg the balance of an exiting builder whose execution address is the pool, is a `Donation`, unless it matches a payment the oracle judged unpaid in the 256 slots before, in which case the oracle stops.
+
 ## Merkle trees and proofs
 
 Since storing all rewards calculations on-chain would be almost impossible and very expensive, merkle trees are used to summarize the state of all validators tracked by the oracle in a given value called **merkle root*. All the computation of the rewards is done off-chain by the oracle, and on every `CHECKPOINT_SIZE_SLOTS` all rewards all calculated and summarized in a new merkle root that is stored on-chain in Ethereum.

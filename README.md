@@ -43,9 +43,25 @@ You need a consensus + execution client + point the oracle to Smooth mainnet con
 --dry-run
 ```
 
+### Glamsterdam (Gloas)
+
+From the Gloas fork on, the execution payload is no longer part of the beacon block (EIP-7732), and builder payments reach the pool as withdrawals. On top of the above, the nodes must:
+
+* Run a consensus client release that supports Gloas and serves `/eth/v1/beacon/execution_payload_envelopes/{block_id}` and `/eth/v1/beacon/states/{state_id}/builder_pending_payments`, for past slots too.
+* Keep running both nodes as archive nodes, as before: the oracle reads past beacon states and the pool balance at past execution blocks.
+
+The oracle knows on which slot each chain forks. At startup it compares that slot with `GLOAS_FORK_EPOCH` from the consensus client's `/eth/v1/config/spec`, and refuses to start if they disagree, or if the client schedules a fork the oracle does not know about. If the client does not schedule it yet, the oracle warns while the fork is ahead, so the client can be upgraded in time.
+
+| Chain | Gloas fork epoch | First Gloas slot | Source |
+| ----- | ---------------- | ---------------- | ------ |
+| Hoodi | 143616 | 4595712 | [eth-clients/hoodi](https://github.com/eth-clients/hoodi/blob/main/metadata/config.yaml) |
+| Mainnet | not scheduled | - | - |
+
+A Gloas slot is processed once the last slot of the epoch after it is finalized, since only then is it known whether its execution payload was included and whether the protocol paid its bid. So an oracle in sync trails finality by about one epoch.
+
 The oracle exposes a REST API documented [here](https://github.com/dappnode/mev-sp-oracle/tree/main/api) that you can use to monitor its health, check your rewards, and calculate your Merkle proofs to claim your rewards. Note that this is optional and [smooth.dappnode.io](smooth.dappnode.io) is provided for convenience, but not needed, since a local hosted oracle can provide the same data.
 
-You can check the sync status. The `oracle_sync_distance_slots` indicates how far the oracle is behind the latest finalized slot, where 0 means totally in sync.
+You can check the sync status. The `oracle_sync_distance_slots` indicates how far the oracle is behind the latest slot it can process, where 0 means totally in sync. Before Gloas that is the latest finalized slot.
 
 ```
 curl localhost:7300/status
