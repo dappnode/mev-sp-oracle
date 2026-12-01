@@ -1,7 +1,10 @@
 package api
 
 import (
+	"encoding/json"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	v1 "github.com/attestantio/go-eth2-client/api/v1"
@@ -343,4 +346,49 @@ func Test_SyncDistance_FromGloas(t *testing.T) {
 
 	// Before the fork nothing changes: the finalized slot is the settled one
 	require.Equal(t, forkSlot-100, oracle.LatestSettledSlot(oracle.HoodiChainId, forkSlot-100))
+}
+
+// The block endpoints tell builder payments apart from the rest of the reward,
+// and say nothing about them for blocks without one
+func Test_BlockEndpoints_BuilderPayment(t *testing.T) {
+	oracleInstance := oracle.NewOracle(&oracle.Config{})
+	api := NewApiService(&oracle.Config{}, &config.CliConfig{}, oracleInstance, nil)
+
+	gloasBlock := oracle.SummarizedBlock{Slot: 20, Block: 19, BlockType: oracle.OkPoolProposal, RewardType: oracle.MevBlock,
+		Reward: big.NewInt(50), BuilderPaymentWei: big.NewInt(48)}
+	fuluBlock := oracle.SummarizedBlock{Slot: 10, Block: 9, BlockType: oracle.OkPoolProposal, RewardType: oracle.VanilaBlock,
+		Reward: big.NewInt(5)}
+	oracleInstance.State().ProposedBlocks = []oracle.SummarizedBlock{fuluBlock, gloasBlock}
+	oracleInstance.State().MissedBlocks = []oracle.SummarizedBlock{{Slot: 11, BlockType: oracle.MissedProposal, Reward: big.NewInt(0)}}
+	oracleInstance.State().WrongFeeBlocks = []oracle.SummarizedBlock{{Slot: 12, Block: 11, BlockType: oracle.WrongFeeRecipient,
+		RewardType: oracle.MevBlock, Reward: big.NewInt(7)}}
+
+	get := func(handler func(http.ResponseWriter, *http.Request)) []map[string]any {
+		w := httptest.NewRecorder()
+		handler(w, httptest.NewRequest(http.MethodGet, "/", nil))
+		require.Equal(t, http.StatusOK, w.Code)
+		var blocks []map[string]any
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &blocks))
+		return blocks
+	}
+
+	proposed := get(api.handleMemoryProposedBlocks)
+	require.Len(t, proposed, 2)
+	require.NotContains(t, proposed[0], "builder_payment_wei")
+	require.Equal(t, "5", proposed[0]["reward_wei"])
+	require.Equal(t, "48", proposed[1]["builder_payment_wei"])
+	require.Equal(t, "50", proposed[1]["reward_wei"])
+
+	all := get(api.handleMemoryAllBlocks)
+	require.Len(t, all, 4)
+	withPayment := 0
+	for _, block := range all {
+		if _, found := block["builder_payment_wei"]; found {
+			withPayment++
+		}
+	}
+	require.Equal(t, 1, withPayment)
+
+	require.NotContains(t, get(api.handleMemoryMissedBlocks)[0], "builder_payment_wei")
+	require.NotContains(t, get(api.handleMemoryWrongFeeBlocks)[0], "builder_payment_wei")
 }

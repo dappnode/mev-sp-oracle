@@ -839,6 +839,7 @@ func (m *ApiService) handleMemoryAllBlocks(w http.ResponseWriter, req *http.Requ
 			Reward:            block.Reward.String(),
 			RewardType:        block.RewardType.String(),
 			WithdrawalAddress: block.WithdrawalAddress,
+			BuilderPaymentWei: optionalWei(block.BuilderPaymentWei),
 		})
 	}
 
@@ -852,6 +853,7 @@ func (m *ApiService) handleMemoryAllBlocks(w http.ResponseWriter, req *http.Requ
 			Reward:            block.Reward.String(),
 			RewardType:        block.RewardType.String(),
 			WithdrawalAddress: block.WithdrawalAddress,
+			BuilderPaymentWei: optionalWei(block.BuilderPaymentWei),
 		})
 	}
 
@@ -865,6 +867,7 @@ func (m *ApiService) handleMemoryAllBlocks(w http.ResponseWriter, req *http.Requ
 			Reward:            block.Reward.String(),
 			RewardType:        block.RewardType.String(),
 			WithdrawalAddress: block.WithdrawalAddress,
+			BuilderPaymentWei: optionalWei(block.BuilderPaymentWei),
 		})
 	}
 
@@ -883,6 +886,7 @@ func (m *ApiService) handleMemoryProposedBlocks(w http.ResponseWriter, req *http
 			Reward:            block.Reward.String(),
 			RewardType:        block.RewardType.String(),
 			WithdrawalAddress: block.WithdrawalAddress,
+			BuilderPaymentWei: optionalWei(block.BuilderPaymentWei),
 		})
 	}
 	m.respondOK(w, proposedBlocks)
@@ -900,6 +904,7 @@ func (m *ApiService) handleMemoryMissedBlocks(w http.ResponseWriter, req *http.R
 			Reward:            block.Reward.String(),
 			RewardType:        block.RewardType.String(),
 			WithdrawalAddress: block.WithdrawalAddress,
+			BuilderPaymentWei: optionalWei(block.BuilderPaymentWei),
 		})
 	}
 	m.respondOK(w, missedBlocks)
@@ -917,6 +922,7 @@ func (m *ApiService) handleMemoryWrongFeeBlocks(w http.ResponseWriter, req *http
 			Reward:            block.Reward.String(),
 			RewardType:        block.RewardType.String(),
 			WithdrawalAddress: block.WithdrawalAddress,
+			BuilderPaymentWei: optionalWei(block.BuilderPaymentWei),
 		})
 	}
 	m.respondOK(w, wrongFeeBlocks)
@@ -1291,6 +1297,14 @@ func syncDistance(latestSettledSlot uint64, latestProcessedSlot uint64) (bool, u
 		return true, 0
 	}
 	return false, latestSettledSlot - latestProcessedSlot
+}
+
+// Returns the amount as a string, empty when nil so omitempty leaves it out
+func optionalWei(amount *big.Int) string {
+	if amount == nil {
+		return ""
+	}
+	return amount.String()
 }
 
 func GetSubInBlock(subs []Subscription, block uint64) []Subscription {
