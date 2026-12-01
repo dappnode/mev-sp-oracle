@@ -48,16 +48,15 @@ func (o *Onchain) GetExecutionPayloadEnvelope(slot uint64, opts ...retry.Option)
 
 // Returns whether the execution payload the bid of the given slot committed to
 // became part of the chain, ie whether the slot is full rather than empty, and
-// the slot of the next beacon block, which decided it
-func (o *Onchain) IsExecutionPayloadIncluded(slot uint64, bid *gloas.ExecutionPayloadBid, opts ...retry.Option) (bool, uint64, error) {
-	finalized, err := o.FinalizedBeaconBlockHeader(opts...)
-	if err != nil {
-		return false, 0, errors.Wrap(err, "could not get finalized beacon block header")
-	}
+// the slot of the next beacon block, which decided it. finalizedSlot is the one
+// the slot was found settled against, so the next beacon block is not after
+// it. It is not fetched again here: a load balanced endpoint can briefly
+// answer with an older one, and the next beacon block would not be found
+func (o *Onchain) IsExecutionPayloadIncluded(slot uint64, finalizedSlot uint64, bid *gloas.ExecutionPayloadBid, opts ...retry.Option) (bool, uint64, error) {
 	blockAtSlot := func(slot uint64) (*spec.VersionedSignedBeaconBlock, error) {
 		return o.GetConsensusBlockAtSlot(slot, opts...)
 	}
-	return isExecutionPayloadIncluded(slot, uint64(finalized.Header.Message.Slot), bid, blockAtSlot)
+	return isExecutionPayloadIncluded(slot, finalizedSlot, bid, blockAtSlot)
 }
 
 // An execution payload is included when the next beacon block builds on it,
@@ -93,11 +92,11 @@ func isExecutionPayloadIncluded(
 // execution payload was included, and whether the payment it promised to the
 // pool is paid. Returns false when the slot is empty, in which case there is
 // no execution block to read events, txs or receipts from.
-func (o *Onchain) fetchGloasSlot(fullBlock *FullBlock) bool {
+func (o *Onchain) fetchGloasSlot(fullBlock *FullBlock, finalizedSlot uint64) bool {
 	slot := fullBlock.GetSlotUint64()
 	bid := fullBlock.GetExecutionPayloadBid()
 
-	included, nextBlockSlot, err := o.IsExecutionPayloadIncluded(slot, bid)
+	included, nextBlockSlot, err := o.IsExecutionPayloadIncluded(slot, finalizedSlot, bid)
 	if err != nil {
 		log.Fatal("could not tell whether the execution payload of slot ", slot, " was included: ", err)
 	}

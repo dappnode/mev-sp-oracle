@@ -332,6 +332,21 @@ func Test_IsExecutionPayloadIncluded(t *testing.T) {
 		require.ErrorContains(t, err, "no finalized beacon block after slot")
 	})
 
+	// The main loop passes the finalized slot it found the slot settled
+	// against. Even when every slot up to the settlement one is missed but
+	// that last one, its beacon block is within reach
+	t.Run("next beacon block at the settlement slot", func(t *testing.T) {
+		settlement := settlementSlot(HoodiChainId, slot)
+		require.LessOrEqual(t, slot+1, settlement)
+		lastOne := gloasBeaconBlock(settlement, 8, gloasBid(settlement, 43, 1, testPoolAddress, 0xbb, 0xcc))
+		included, nextBlockSlot, err := isExecutionPayloadIncluded(slot, settlement, bid, chain(map[uint64]*spec.VersionedSignedBeaconBlock{
+			settlement: lastOne,
+		}))
+		require.NoError(t, err)
+		require.True(t, included)
+		require.Equal(t, settlement, nextBlockSlot)
+	})
+
 	t.Run("beacon node error", func(t *testing.T) {
 		_, _, err := isExecutionPayloadIncluded(slot, slot+64, bid, func(uint64) (*spec.VersionedSignedBeaconBlock, error) {
 			return nil, errors.New("connection refused")

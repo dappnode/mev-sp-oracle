@@ -265,7 +265,7 @@ func mainLoop(oracleInstance *oracle.Oracle, onchain *oracle.Onchain, cfg *oracl
 		if oracleInstance.State().NextSlotToProcess <= latestSettledSlot {
 
 			// Fetch block information
-			fullBlock := onchain.FetchFullBlock(oracleInstance.State().NextSlotToProcess, oracleInstance)
+			fullBlock := onchain.FetchFullBlock(oracleInstance.State().NextSlotToProcess, finalizedSlot, oracleInstance)
 
 			// Process the block
 			processedSlot, err := oracleInstance.AdvanceStateToNextSlot(fullBlock)

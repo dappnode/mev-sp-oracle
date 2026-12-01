@@ -27,6 +27,14 @@ import (
 // so they are disabled by default, only to be run manually.
 var skip = true
 
+// The latest finalized slot of the node, for the tests that need one
+func finalizedSlot(t *testing.T, onchain *Onchain) uint64 {
+	t.Helper()
+	finalized, err := onchain.FinalizedBeaconBlockHeader()
+	require.NoError(t, err)
+	return uint64(finalized.Header.Message.Slot)
+}
+
 // Not a test per se, just an util to fetch block and store them for mocking
 func Test_GetFullBlockAtSlot(t *testing.T) {
 	// Uncomment to run
@@ -52,7 +60,7 @@ func Test_GetFullBlockAtSlot(t *testing.T) {
 	require.NoError(t, err)
 
 	// Fetch all information from the blockchain
-	fullBlock := onchain.FetchFullBlock(slotToFetch, oracle, fetchHeaderAndReceipts)
+	fullBlock := onchain.FetchFullBlock(slotToFetch, finalizedSlot(t, onchain), oracle, fetchHeaderAndReceipts)
 
 	// Serialize to json and dump to file
 	jsonData, err := json.MarshalIndent(fullBlock, "", " ")
@@ -134,7 +142,7 @@ func Test_BlocksWithInternalTx(t *testing.T) {
 	require.NoError(t, err)
 	oracle := NewOracle(&Config{})
 
-	fullBlock := onchain.FetchFullBlock(8097330, oracle)
+	fullBlock := onchain.FetchFullBlock(8097330, finalizedSlot(t, onchain), oracle)
 	donations := fullBlock.GetDonations(pool)
 	mevReward, isMev, recipient := fullBlock.MevRewardInWei()
 	require.Equal(t, big.NewInt(0).SetUint64(31995314350342039), mevReward)
@@ -158,7 +166,7 @@ func Test_BlocksWithInternalTx2(t *testing.T) {
 
 	// Self destruct that does not trigger EtherReceived event
 	// https://etherscan.io/tx/0x60571ab93a187c7e8f8ae7952430a7de64b47843e716cbd53a0fa741316569c6
-	fullBlock := onchain.FetchFullBlock(ExceptionSlotMainnet1, oracle)
+	fullBlock := onchain.FetchFullBlock(ExceptionSlotMainnet1, finalizedSlot(t, onchain), oracle)
 	donations := fullBlock.GetDonations(pool)
 	mevReward, isMev, recipient := fullBlock.MevRewardInWei()
 	require.Equal(t, big.NewInt(0).SetUint64(177043568463114308), mevReward)
@@ -373,7 +381,7 @@ func Test_EndToEnd(t *testing.T) {
 		oracleInstance.State().LatestProcessedSlot = slot - 1
 
 		// Fetch block information
-		fullBlock := onchain.FetchFullBlock(oracleInstance.State().NextSlotToProcess, oracleInstance)
+		fullBlock := onchain.FetchFullBlock(oracleInstance.State().NextSlotToProcess, finalizedSlot(t, onchain), oracleInstance)
 
 		// Store the block for mocking later
 		//isPoolRewarded := fullBlock.isAddressRewarded(oracleInstance.cfg.PoolAddress)
@@ -461,7 +469,7 @@ func Test_EndToEnd_Mainnet(t *testing.T) {
 		oracleInstance.State().LatestProcessedSlot = slot - 1
 
 		// Fetch block information
-		fullBlock := onchain.FetchFullBlock(oracleInstance.State().NextSlotToProcess, oracleInstance)
+		fullBlock := onchain.FetchFullBlock(oracleInstance.State().NextSlotToProcess, finalizedSlot(t, onchain), oracleInstance)
 
 		// Advance state to next slot based on the information we got from the block
 		processedSlot, err := oracleInstance.AdvanceStateToNextSlot(fullBlock)
@@ -531,7 +539,7 @@ func Test_Mainnet_BeaverIssue(t *testing.T) {
 		oracleInstance.State().LatestProcessedSlot = slot - 1
 
 		// Fetch block information
-		fullBlock := onchain.FetchFullBlock(oracleInstance.State().NextSlotToProcess, oracleInstance)
+		fullBlock := onchain.FetchFullBlock(oracleInstance.State().NextSlotToProcess, finalizedSlot(t, onchain), oracleInstance)
 
 		// Advance state to next slot based on the information we got from the block
 		processedSlot, err := oracleInstance.AdvanceStateToNextSlot(fullBlock)

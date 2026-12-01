@@ -1043,8 +1043,11 @@ func (o *Onchain) GetAddressEthBalance(account common.Address, opts ...retry.Opt
 // proposing the block at this slot is i) subscribed to the pool or ii) its reward
 // goes to the pool. This allows to fetch less information on the blocks that are
 // not relevant to the pool. If fetchAll is enabled, the whole content of the block
-// is fetched no matter what, just for debugging purposes, will slow down sync
-func (o *Onchain) FetchFullBlock(slot uint64, oracle *Oracle, opt ...bool) *FullBlock {
+// is fetched no matter what, just for debugging purposes, will slow down sync.
+// finalizedSlot is the finalized slot the slot was found settled against, see
+// LatestSettledSlot. From Gloas on, what happened to the slot is read from the
+// finalized beacon blocks after it, up to that one
+func (o *Onchain) FetchFullBlock(slot uint64, finalizedSlot uint64, oracle *Oracle, opt ...bool) *FullBlock {
 	var fetchAll bool
 	if len(opt) > 1 {
 		log.Fatal("invalid number of arguments, just one opt is allowed")
@@ -1095,7 +1098,7 @@ func (o *Onchain) FetchFullBlock(slot uint64, oracle *Oracle, opt ...bool) *Full
 		// From Gloas on, the beacon block carries a bid and the execution payload
 		// is published separately. An empty slot has no execution block, so
 		// there are no events, txs or receipts to fetch
-		if fullBlock.IsGloas() && !o.fetchGloasSlot(fullBlock) {
+		if fullBlock.IsGloas() && !o.fetchGloasSlot(fullBlock, finalizedSlot) {
 			return fullBlock
 		}
 
