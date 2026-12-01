@@ -57,6 +57,11 @@ var ExceptionSlotMainnet5 = uint64(14969540)
 // Apply the detection only from the slot where it was first deployed. Before it,
 // forced payments stay handled by the exception table above, exactly as the
 // oracle handled them when those roots were produced.
+//
+// Chains not listed here nor below, like Hoodi, run the latest detector from
+// genesis. Listing Hoodi at its Gloas fork slot would turn the detection off
+// for its history before the fork. As is, the Gloas path of the detector,
+// which leaves builder withdrawals out, runs on Hoodi from the fork on.
 var ForcedPaymentActivationSlot = map[uint64]uint64{
 	MainnetChainId: 14950448,
 }
