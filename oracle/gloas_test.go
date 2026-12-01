@@ -120,9 +120,9 @@ func Test_SettlementSlot(t *testing.T) {
 	require.Equal(t, uint64(20_000_000), settlementSlot(MainnetChainId, 20_000_000))
 
 	// From Gloas on, wait until the epoch after the slot's one is finalized.
-	// The fork slot is the first of epoch 132352
-	require.Equal(t, uint64(132352*32), testGloasSlot)
-	lastSlotOfNextEpoch := uint64(132354*32 - 1)
+	// The fork slot is the first of epoch 143616
+	require.Equal(t, uint64(143616*32), testGloasSlot)
+	lastSlotOfNextEpoch := uint64(143618*32 - 1)
 	require.Equal(t, lastSlotOfNextEpoch, settlementSlot(HoodiChainId, testGloasSlot))
 	require.Equal(t, lastSlotOfNextEpoch, settlementSlot(HoodiChainId, testGloasSlot+17))
 	require.Equal(t, lastSlotOfNextEpoch, settlementSlot(HoodiChainId, testGloasSlot+31))

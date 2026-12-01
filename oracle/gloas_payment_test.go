@@ -168,7 +168,7 @@ func Test_FetchBuilderPendingPayments(t *testing.T) {
 		`{"weight":"0","withdrawal":{"fee_recipient":"0x0000000000000000000000000000000000000000","amount":"0","builder_index":"0"},"proposer_index":"0"}]}`
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/eth/v1/beacon/states/4235327/builder_pending_payments" {
+		if r.URL.Path != "/eth/v1/beacon/states/4595775/builder_pending_payments" {
 			http.Error(w, `{"code":404,"message":"not found"}`, http.StatusNotFound)
 			return
 		}
@@ -177,7 +177,7 @@ func Test_FetchBuilderPendingPayments(t *testing.T) {
 	}))
 	defer server.Close()
 
-	payments, err := fetchBuilderPendingPayments(server.URL, "4235327")
+	payments, err := fetchBuilderPendingPayments(server.URL, "4595775")
 	require.NoError(t, err)
 	require.Len(t, payments, 2)
 	require.Equal(t, 720_000*ethInGwei, payments[0].Weight)

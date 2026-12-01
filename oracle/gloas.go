@@ -25,8 +25,10 @@ import (
 // forks: the oracle stops at a Gloas beacon block it can't place rather than
 // processing it, so history is never computed with the wrong rules.
 var GloasForkSlot = map[uint64]uint64{
-	// Epoch 132352, https://blog.ethereum.org/2026/10/16/glamsterdam-hoodi-announcement
-	HoodiChainId: 4235264,
+	// Epoch 143616, at timestamp 1797361944. GLOAS_FORK_EPOCH in
+	// https://github.com/eth-clients/hoodi/blob/main/metadata/config.yaml
+	// The earlier schedule at epoch 132352 was cancelled
+	HoodiChainId: 4595712,
 }
 
 // Whether the slot belongs to the Gloas fork on the given chain
