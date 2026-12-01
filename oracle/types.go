@@ -179,6 +179,17 @@ type BuilderWithdrawalDonation struct {
 	AmountWei       *big.Int `json:"amount_wei"`
 }
 
+// Gloas only: the tips a payload sent to the pool as its fee recipient in a slot
+// whose bid paid another address, so they are no reward of the proposal, see
+// bidPaysAnotherAddress. That ETH is in the pool, so it is shared among the
+// eligible validators as a donation. It comes with no event nor tx
+type TipDonation struct {
+	Slot          uint64   `json:"slot"`
+	Block         uint64   `json:"block"`
+	ProposerIndex uint64   `json:"proposer_index"`
+	AmountWei     *big.Int `json:"amount_wei"`
+}
+
 type FullBlock struct {
 
 	// consensus data: duty (mandatory, who should propose the block)
@@ -297,6 +308,11 @@ type OracleState struct {
 	// nor tx, so they are kept apart, see RunOffchainReconciliation. Omitted
 	// when empty, so states saved before Gloas keep their hash
 	BuilderWithdrawalDonations []*BuilderWithdrawalDonation `json:"builder_withdrawal_donations,omitempty"`
+
+	// Tips shared as donations, see TipDonation. Kept apart from Donations for
+	// the same reason. Omitted when empty, so states saved before Gloas keep
+	// their hash
+	TipDonations []*TipDonation `json:"tip_donations,omitempty"`
 
 	// Summarized versions of the blocks
 	ProposedBlocks []SummarizedBlock `json:"proposed_blocks"`

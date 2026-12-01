@@ -201,6 +201,7 @@ func (or *Oracle) AdvanceStateToNextSlot(fullBlock *FullBlock) (uint64, error) {
 
 	// Get donations to the pool in this block
 	blockDonations := fullBlock.GetDonations(or.cfg.PoolAddress)
+	donatedTips := fullBlock.GetDonatedTips(or.cfg.PoolAddress)
 
 	// Store all events raw for trazability
 	or.state.SubscriptionEvents = append(or.state.SubscriptionEvents, fullBlock.Events.SubscribeValidator...)
@@ -249,6 +250,7 @@ func (or *Oracle) AdvanceStateToNextSlot(fullBlock *FullBlock) (uint64, error) {
 	// Handle the donations from this block
 	or.handleDonations(blockDonations)
 	or.handleBuilderWithdrawalDonations(builderDonations)
+	or.handleTipDonation(summarizedBlock, donatedTips)
 
 	// Manual bans/unbans should always be the last thing to be processed in each block, since
 	// we want to ensure they persist to the next block
@@ -956,6 +958,10 @@ func (or *Oracle) RunOffchainReconciliation() error {
 	for _, donation := range or.state.BuilderWithdrawalDonations {
 		assets.Add(assets, donation.AmountWei)
 	}
+	// Tips reach the pool without any event
+	for _, donation := range or.state.TipDonations {
+		assets.Add(assets, donation.AmountWei)
+	}
 	for _, block := range or.state.ProposedBlocks {
 		// Paid from the builder's deposit, without any event
 		executionReward := block.Reward
@@ -1108,6 +1114,28 @@ func (or *Oracle) handleDonations(donations []*contract.ContractEtherReceived) {
 			"TxHash":      donation.Raw.TxHash.String(),
 		}).Info("[Reward]")
 	}
+}
+
+// Shares among the eligible validators the tips a payload sent to the pool in a
+// slot whose bid paid another address, exactly as a donation, and records them
+func (or *Oracle) handleTipDonation(block SummarizedBlock, tips *big.Int) {
+	if tips.Sign() == 0 {
+		return
+	}
+	or.increaseAllPendingRewards(tips)
+	or.state.TipDonations = append(or.state.TipDonations, &TipDonation{
+		Slot:          block.Slot,
+		Block:         block.Block,
+		ProposerIndex: block.ValidatorIndex,
+		AmountWei:     new(big.Int).Set(tips),
+	})
+	log.WithFields(log.Fields{
+		"Slot":        block.Slot,
+		"BlockNumber": block.Block,
+		"ValIndex":    block.ValidatorIndex,
+		"RewardWei":   tips,
+		"Type":        "TipDonation",
+	}).Info("[Reward] Bid paid another address, the tips its payload sent to the pool are shared as a donation")
 }
 
 // Handles a correct block proposal into the pool

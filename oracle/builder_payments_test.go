@@ -356,6 +356,7 @@ func Test_StateHash_BuilderPaymentFields(t *testing.T) {
 		require.NoError(t, err)
 		require.NotContains(t, string(rawBytes), "builder_payment")
 		require.NotContains(t, string(rawBytes), "builder_withdrawal")
+		require.NotContains(t, string(rawBytes), "tip_donations")
 
 		found, err := oracle.LoadFromBytes(rawBytes)
 		require.NoError(t, err)
@@ -384,6 +385,8 @@ func Test_StateHash_BuilderPaymentFields(t *testing.T) {
 		donation := &BuilderWithdrawalDonation{Slot: 12, Block: 10, WithdrawalIndex: 777, BuilderIndex: 42, AmountWei: utils.GweiToWei(5)}
 		state.RecentUnpaidBuilderPayments = []*BuilderPayment{unpaid}
 		state.BuilderWithdrawalDonations = []*BuilderWithdrawalDonation{donation}
+		tips := &TipDonation{Slot: 13, Block: 11, ProposerIndex: 1000, AmountWei: big.NewInt(7)}
+		state.TipDonations = []*TipDonation{tips}
 		rawBytes, err := serializeStateWithHash(state)
 		require.NoError(t, err)
 
@@ -392,6 +395,7 @@ func Test_StateHash_BuilderPaymentFields(t *testing.T) {
 		require.True(t, found)
 		require.Equal(t, []*BuilderPayment{unpaid}, oracle.state.RecentUnpaidBuilderPayments)
 		require.Equal(t, []*BuilderWithdrawalDonation{donation}, oracle.state.BuilderWithdrawalDonations)
+		require.Equal(t, []*TipDonation{tips}, oracle.state.TipDonations)
 	})
 
 	t.Run("emptied lists are omitted again", func(t *testing.T) {

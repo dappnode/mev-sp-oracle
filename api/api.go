@@ -351,15 +351,22 @@ func (m *ApiService) handleMemoryStatistics(w http.ResponseWriter, req *http.Req
 	}
 
 	// From Gloas, builder withdrawals to the pool that paid no credited payment
-	// are shared as donations too. They have no tx, so /memory/donations does
-	// not list them
-	for _, donation := range m.oracle.State().BuilderWithdrawalDonations {
-		totalDonationsWei.Add(totalDonationsWei, donation.AmountWei)
-		totalRewardsSentWei.Add(totalRewardsSentWei, donation.AmountWei)
+	// are shared as donations too, and so are the tips a payload sent to the
+	// pool when its bid paid another address. They have no tx, so
+	// /memory/donations does not list them
+	addEventlessDonation := func(slot uint64, amountWei *big.Int) {
+		totalDonationsWei.Add(totalDonationsWei, amountWei)
+		totalRewardsSentWei.Add(totalRewardsSentWei, amountWei)
 
-		if donation.Slot > limitSlot {
-			totalRewardsSent30DaysWei.Add(totalRewardsSent30DaysWei, donation.AmountWei)
+		if slot > limitSlot {
+			totalRewardsSent30DaysWei.Add(totalRewardsSent30DaysWei, amountWei)
 		}
+	}
+	for _, donation := range m.oracle.State().BuilderWithdrawalDonations {
+		addEventlessDonation(donation.Slot, donation.AmountWei)
+	}
+	for _, donation := range m.oracle.State().TipDonations {
+		addEventlessDonation(donation.Slot, donation.AmountWei)
 	}
 
 	rewardsPerValidatorPer30Days := big.NewInt(0)

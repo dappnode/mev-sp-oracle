@@ -259,6 +259,35 @@ func (b *FullBlock) BidPromisesPaymentTo(address string) bool {
 	return !b.IsSelfBuilt() && bid.Value > 0 && utils.Equals(bid.FeeRecipient.String(), address)
 }
 
+// Whether the bid promised a payment to an address other than the pool. The
+// proposer then chose to be paid elsewhere, which is a wrong fee recipient
+// whatever its payload sent the pool: a few wei of tips to the pool must not
+// cover a payment the proposer kept. False before Gloas, for self-built
+// payloads, and for bids of value 0, whose payment comes in the payload
+func (b *FullBlock) bidPaysAnotherAddress(poolAddress string) bool {
+	if !b.IsGloas() || b.IsSelfBuilt() {
+		return false
+	}
+	bid := b.GetExecutionPayloadBid()
+	return bid.Value > 0 && !utils.Equals(bid.FeeRecipient.String(), poolAddress)
+}
+
+// Returns the tips the payload sent to the pool as its fee recipient when the
+// bid paid another address, zero otherwise. They are no reward of the proposal
+// but they are in the pool, so they are shared as a donation. A payment to the
+// pool with an event in such a payload is shared as a donation too, see
+// GetDonations
+func (b *FullBlock) GetDonatedTips(poolAddress string) *big.Int {
+	if !b.bidPaysAnotherAddress(poolAddress) || !b.HasExecutionPayload() {
+		return big.NewInt(0)
+	}
+	reward, sent, rewardType := b.GetSentRewardAndType(poolAddress, false)
+	if !sent || rewardType != VanilaBlock {
+		return big.NewInt(0)
+	}
+	return reward
+}
+
 // Records the payment the bid promised to the pool, and whether the protocol
 // pays it
 func (b *FullBlock) SetBuilderPayment(paid bool) {
@@ -355,6 +384,13 @@ func (b *FullBlock) gloasProposal(poolAddress string, isSubscriber bool) gloasPr
 		return gloasProposal{correctFeeRecipient: sent, reward: reward, rewardType: rewardType}
 	}
 
+	// The proposer chose a bid paying someone else. Whatever the payload sent
+	// the pool is shared as a donation instead, see GetDonatedTips
+	bid := b.GetExecutionPayloadBid()
+	if b.bidPaysAnotherAddress(poolAddress) {
+		return gloasProposal{correctFeeRecipient: false, reward: utils.GweiToWei(uint64(bid.Value)), rewardType: MevBlock}
+	}
+
 	proposal := gloasProposal{reward: big.NewInt(0), rewardType: MevBlock}
 
 	if b.BuilderPayment != nil && b.BuilderPayment.Paid {
@@ -375,7 +411,6 @@ func (b *FullBlock) gloasProposal(poolAddress string, isSubscriber bool) gloasPr
 		}
 	}
 
-	bid := b.GetExecutionPayloadBid()
 	if utils.Equals(bid.FeeRecipient.String(), poolAddress) {
 		// A withheld payload whose payment was dropped sent nothing
 		if !b.HasExecutionPayload() && proposal.builderPaymentWei == nil {
@@ -385,9 +420,9 @@ func (b *FullBlock) gloasProposal(poolAddress string, isSubscriber bool) gloasPr
 		return proposal
 	}
 
-	// The bid paid someone else. Should the payload still have paid the pool,
-	// that ETH is credited as before Gloas, otherwise it would be left
-	// unallocated
+	// A bid of value 0 naming someone else, eg a trusted bid paid by a tx in
+	// its payload. Should the payload have paid the pool, that ETH is credited
+	// as before Gloas, otherwise it would be left unallocated
 	if payloadPaidPool {
 		proposal.correctFeeRecipient = true
 		return proposal

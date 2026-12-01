@@ -158,7 +158,8 @@ A Gloas slot is processed once the last slot of the epoch after it is finalized,
 | Bid paying the pool, included, payment cancelled | `ProposalOk` | Anything its payload sent to the pool, maybe none |
 | Bid paying the pool, withheld, not paid | `ProposalMissed` | None |
 | Bid of value 0 with the pool as fee recipient, eg a trusted bid paid with a tx in the payload | `ProposalOk` if included, `ProposalMissed` if withheld | What the payload sent to the pool, maybe none |
-| Bid paying another address | `ProposalWrongFee`, so a ban, unless its payload still sent ETH to the pool: then `ProposalOk` with that | None |
+| Bid of value 0 naming another address | `ProposalOk` if its payload sent ETH to the pool, `ProposalWrongFee` otherwise | What the payload sent to the pool |
+| Bid of value above 0 paying another address | `ProposalWrongFee`, so a ban, whatever its payload sent to the pool. An unsubscribed proposer is not subscribed | None. Anything its payload sent to the pool is shared as a `Donation` |
 | Nothing proposed | `ProposalMissed` | None |
 
 A bid value paid to the pool is credited in the slot of the bid, and stays in flight until its withdrawal reaches the pool: in flight payments count as pool assets in the onchain reconciliation. A builder withdrawal to the pool that pays no credited payment, eg the balance of an exiting builder whose execution address is the pool, is a `Donation`, unless it matches a payment the oracle judged unpaid in the 256 slots before, in which case the oracle stops.

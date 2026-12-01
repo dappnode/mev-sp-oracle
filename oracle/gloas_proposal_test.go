@@ -148,6 +148,7 @@ func Test_SummarizedBlock_GloasProposals(t *testing.T) {
 		builderPaymentWei *big.Int
 		hasExecutionBlock bool
 		expectedDonations int
+		donatedTips       func(*FullBlock) *big.Int
 	}{
 		// The proposer built its own payload, judged as before Gloas
 		{
@@ -268,13 +269,45 @@ func Test_SummarizedBlock_GloasProposals(t *testing.T) {
 			reward:     func(*FullBlock) *big.Int { return bidValueWei },
 		},
 		{
-			// Credited anyway, or it would be left unallocated in the pool
+			// The proposer kept the bid's payment. What the payload sent the
+			// pool does not make up for it, it is shared as a donation
 			name: "bid paid to another address, but the payload paid the pool",
 			scenario: gloasScenario{builder: 42, bidValueGwei: testBidValueGwei, bidFeeRecipient: testBuilderAddress, included: true,
+				executionPaymentWei: executionPayment},
+			blockType:         WrongFeeRecipient,
+			rewardType:        MevBlock,
+			reward:            func(*FullBlock) *big.Int { return bidValueWei },
+			hasExecutionBlock: true,
+			expectedDonations: 1,
+		},
+		{
+			name: "bid paid to another address, but the pool collected the tips",
+			scenario: gloasScenario{builder: 42, bidValueGwei: testBidValueGwei, bidFeeRecipient: testBuilderAddress, included: true,
+				payloadFeeRecipient: testPoolAddress, tipsToPayloadFeeRec: true},
+			blockType:         WrongFeeRecipient,
+			rewardType:        MevBlock,
+			reward:            func(*FullBlock) *big.Int { return bidValueWei },
+			hasExecutionBlock: true,
+			donatedTips:       func(b *FullBlock) *big.Int { return tipsOf(t, b) },
+		},
+		{
+			// A bid of value 0 promises nothing, so the payment in its payload
+			// is the proposal's reward, as before
+			name: "bid of value 0 naming another address, the payload paid the pool",
+			scenario: gloasScenario{builder: 42, bidFeeRecipient: testBuilderAddress, included: true,
 				executionPaymentWei: executionPayment},
 			blockType:         OkPoolProposal,
 			rewardType:        MevBlock,
 			reward:            func(*FullBlock) *big.Int { return executionPayment },
+			hasExecutionBlock: true,
+		},
+		{
+			name: "bid of value 0 naming another address, the pool collected the tips",
+			scenario: gloasScenario{builder: 42, bidFeeRecipient: testBuilderAddress, included: true,
+				payloadFeeRecipient: testPoolAddress, tipsToPayloadFeeRec: true},
+			blockType:         OkPoolProposal,
+			rewardType:        VanilaBlock,
+			reward:            func(b *FullBlock) *big.Int { return tipsOf(t, b) },
 			hasExecutionBlock: true,
 		},
 	}
@@ -298,8 +331,15 @@ func Test_SummarizedBlock_GloasProposals(t *testing.T) {
 				require.Zero(t, summary.Block)
 			}
 
-			// An execution payment is a MEV reward, not a donation
-			require.Empty(t, fullBlock.GetDonations(testPoolAddress))
+			// An execution payment is a MEV reward, not a donation, unless the
+			// bid paid another address
+			require.Len(t, fullBlock.GetDonations(testPoolAddress), tt.expectedDonations)
+			donatedTips := big.NewInt(0)
+			if tt.donatedTips != nil {
+				donatedTips = tt.donatedTips(fullBlock)
+				require.Positive(t, donatedTips.Sign())
+			}
+			require.Equal(t, donatedTips, fullBlock.GetDonatedTips(testPoolAddress))
 		})
 	}
 }
@@ -427,5 +467,114 @@ func Test_AdvanceStateToNextSlot_GloasProposals(t *testing.T) {
 		total := new(big.Int).Add(utils.GweiToWei(testBidValueGwei), tipsOf(t, fullBlock))
 		require.Equal(t, total, oracle.state.ProposedBlocks[0].Reward)
 		require.NoError(t, oracle.RunOffchainReconciliation())
+	})
+}
+
+// A bid paying the proposer's own address while the payload sends the pool a
+// few wei is a wrong fee recipient. What the payload sent is still in the pool,
+// and is shared among the eligible validators as a donation
+func Test_AdvanceStateToNextSlot_BidPayingAnotherAddress(t *testing.T) {
+	withdrawalAddress := "0x1111111111111111111111111111111111111111"
+	otherValidator := uint64(1)
+	executionPayment := big.NewInt(3_000_000_000_000_000)
+
+	// The bid pays 0.0482 ETH to the proposer's own address, the pool gets the
+	// payload's tips as its fee recipient, or a tx from the builder
+	tipsToPool := gloasScenario{builder: 42, bidValueGwei: testBidValueGwei, bidFeeRecipient: testBuilderAddress, included: true,
+		payloadFeeRecipient: testPoolAddress, tipsToPayloadFeeRec: true}
+	paymentToPool := gloasScenario{builder: 42, bidValueGwei: testBidValueGwei, bidFeeRecipient: testBuilderAddress, included: true,
+		executionPaymentWei: executionPayment}
+
+	// Liabilities of a fresh oracle, ie everything it shared
+	shared := func(oracle *Oracle) *big.Int {
+		total := new(big.Int).Set(oracle.state.PoolAccumulatedFees)
+		for _, validator := range oracle.state.Validators {
+			total.Add(total, validator.PendingRewardsWei)
+			total.Add(total, validator.AccumulatedRewardsWei)
+		}
+		return total
+	}
+
+	t.Run("subscribed proposer, tips to the pool", func(t *testing.T) {
+		oracle := gloasTestOracle(t)
+		oracle.addSubscription(uint64(testProposer), withdrawalAddress, "0x")
+		oracle.addSubscription(otherValidator, withdrawalAddress, "0x")
+
+		fullBlock := tipsToPool.block(t)
+		tips := tipsOf(t, fullBlock)
+		_, err := oracle.AdvanceStateToNextSlot(fullBlock)
+		require.NoError(t, err)
+
+		require.Equal(t, Banned, oracle.state.Validators[uint64(testProposer)].ValidatorStatus)
+		require.Len(t, oracle.state.WrongFeeBlocks, 1)
+		require.Empty(t, oracle.state.ProposedBlocks)
+		require.Equal(t, []*TipDonation{{Slot: testProposalSlot, Block: 5000, ProposerIndex: uint64(testProposer), AmountWei: tips}},
+			oracle.state.TipDonations)
+		require.Positive(t, oracle.state.Validators[otherValidator].PendingRewardsWei.Sign())
+		require.Equal(t, tips, shared(oracle))
+
+		require.NoError(t, oracle.RunOffchainReconciliation())
+		require.NoError(t, oracle.RunOnchainReconciliation(tips, nil))
+	})
+
+	t.Run("subscribed proposer, payment to the pool", func(t *testing.T) {
+		oracle := gloasTestOracle(t)
+		oracle.addSubscription(uint64(testProposer), withdrawalAddress, "0x")
+		oracle.addSubscription(otherValidator, withdrawalAddress, "0x")
+
+		fullBlock := paymentToPool.block(t)
+		_, err := oracle.AdvanceStateToNextSlot(fullBlock)
+		require.NoError(t, err)
+
+		require.Equal(t, Banned, oracle.state.Validators[uint64(testProposer)].ValidatorStatus)
+		// It has a tx and an event, so it is an ordinary donation
+		require.Len(t, oracle.state.Donations, 1)
+		require.Equal(t, executionPayment, oracle.state.Donations[0].DonationAmount)
+		require.Empty(t, oracle.state.TipDonations)
+		require.Equal(t, executionPayment, shared(oracle))
+
+		require.NoError(t, oracle.RunOffchainReconciliation())
+		require.NoError(t, oracle.RunOnchainReconciliation(executionPayment, nil))
+	})
+
+	t.Run("unknown proposer is not subscribed", func(t *testing.T) {
+		for _, scenario := range []gloasScenario{tipsToPool, paymentToPool} {
+			oracle := gloasTestOracle(t)
+			oracle.addSubscription(otherValidator, withdrawalAddress, "0x")
+
+			fullBlock := scenario.block(t)
+			received := executionPayment
+			if scenario.tipsToPayloadFeeRec {
+				received = tipsOf(t, fullBlock)
+			}
+			_, err := oracle.AdvanceStateToNextSlot(fullBlock)
+			require.NoError(t, err)
+
+			_, found := oracle.state.Validators[uint64(testProposer)]
+			require.False(t, found)
+			require.Empty(t, oracle.state.WrongFeeBlocks)
+			require.Equal(t, received, shared(oracle))
+			require.NoError(t, oracle.RunOffchainReconciliation())
+			require.NoError(t, oracle.RunOnchainReconciliation(received, nil))
+		}
+	})
+
+	// A bid of value 0 promises nothing: the payment in its payload is the
+	// proposal's reward, and the proposer is auto subscribed, as before
+	t.Run("bid of value 0 naming another address", func(t *testing.T) {
+		oracle := gloasTestOracle(t)
+
+		fullBlock := gloasScenario{builder: 42, bidFeeRecipient: testBuilderAddress, included: true,
+			executionPaymentWei: executionPayment}.block(t)
+		_, err := oracle.AdvanceStateToNextSlot(fullBlock)
+		require.NoError(t, err)
+
+		require.Equal(t, Active, oracle.state.Validators[uint64(testProposer)].ValidatorStatus)
+		require.Len(t, oracle.state.ProposedBlocks, 1)
+		require.Equal(t, executionPayment, oracle.state.ProposedBlocks[0].Reward)
+		require.Empty(t, oracle.state.Donations)
+		require.Empty(t, oracle.state.TipDonations)
+		require.NoError(t, oracle.RunOffchainReconciliation())
+		require.NoError(t, oracle.RunOnchainReconciliation(executionPayment, nil))
 	})
 }

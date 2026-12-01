@@ -782,8 +782,10 @@ func (b *FullBlock) GetDonations(poolAddress string) []*contract.ContractEtherRe
 	// We need to filter out mev rewards
 	mevReward, isMev, mevRec := b.MevRewardInWei()
 
-	// If no mev reward or mev reward but not to the pool
-	if !isMev || !utils.Equals(mevRec, poolAddress) {
+	// If no mev reward or mev reward but not to the pool. From Gloas, a payment
+	// to the pool in the payload of a bid paying someone else is no reward of
+	// the proposal either, see bidPaysAnotherAddress
+	if !isMev || !utils.Equals(mevRec, poolAddress) || b.bidPaysAnotherAddress(poolAddress) {
 		// In this case we dont expect any etherReceived event due to MEV
 		// All events are donations
 		return b.Events.EtherReceived
