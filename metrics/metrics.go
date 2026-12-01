@@ -36,6 +36,15 @@ var (
 		},
 	)
 
+	// Should stay at zero: any increase is worth an alert, see the README
+	UnexpectedBuilderWithdrawals = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "oracle",
+			Name:      "unexpected_builder_withdrawals_total",
+			Help:      "Builder withdrawals to the pool that paid no credited builder payment, shared as donations",
+		},
+	)
+
 	KnownRootAndSlot = promauto.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: "oracle",

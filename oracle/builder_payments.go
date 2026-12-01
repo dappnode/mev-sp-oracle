@@ -7,6 +7,7 @@ import (
 	"github.com/attestantio/go-eth2-client/spec/capella"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/dappnode/mev-sp-oracle/constants"
+	"github.com/dappnode/mev-sp-oracle/metrics"
 	"github.com/dappnode/mev-sp-oracle/utils"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
@@ -62,20 +63,26 @@ func (or *Oracle) trackBuilderPayment(payment *BuilderPayment) {
 }
 
 // Stops tracking the builder payments whose withdrawal reached the pool in the
-// execution payload of this slot. Every builder withdrawal to the pool must
-// match a credited payment: otherwise that ETH would be left unallocated, so
-// the slot is rejected and the state left untouched.
+// execution payload of this slot, and returns the builder withdrawals to the
+// pool that paid none of them, to be shared as donations, see
+// handleBuilderWithdrawalDonations. Those are not expected: a builder exiting
+// with the pool as its execution address would send one.
+//
+// Except when one matches a payment the oracle judged unpaid shortly before:
+// that verdict was then wrong, and the proposal it was based on is already
+// processed, so the slot is rejected and the state left untouched.
 //
 // A payment is matched by builder and amount. When two in flight share both,
 // which one is matched first makes no difference to the books.
-func (or *Oracle) settleArrivedBuilderPayments(fullBlock *FullBlock) error {
+func (or *Oracle) settleArrivedBuilderPayments(fullBlock *FullBlock) ([]*BuilderWithdrawalDonation, error) {
 	withdrawals := fullBlock.BuilderWithdrawalsTo(or.cfg.PoolAddress)
 	if len(withdrawals) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	remaining := append([]*BuilderPayment{}, or.state.InFlightBuilderPayments...)
 	arrived := make([]*BuilderPayment, 0, len(withdrawals))
+	donations := make([]*BuilderWithdrawalDonation, 0)
 
 	for _, withdrawal := range withdrawals {
 		builderIndex := uint64(withdrawal.ValidatorIndex &^ builderIndexFlag)
@@ -88,12 +95,27 @@ func (or *Oracle) settleArrivedBuilderPayments(fullBlock *FullBlock) error {
 				break
 			}
 		}
-		if matched < 0 {
-			return errors.New(fmt.Sprintf("withdrawal %d in block %d pays %s wei from builder %d to the pool, "+
-				"but no such builder payment was credited", withdrawal.Index, fullBlock.GetBlockNumber(), amountWei, builderIndex))
+		if matched >= 0 {
+			arrived = append(arrived, remaining[matched])
+			remaining = append(remaining[:matched], remaining[matched+1:]...)
+			continue
 		}
-		arrived = append(arrived, remaining[matched])
-		remaining = append(remaining[:matched], remaining[matched+1:]...)
+
+		for _, unpaid := range or.state.RecentUnpaidBuilderPayments {
+			if unpaid.BuilderIndex == builderIndex && unpaid.AmountWei.Cmp(amountWei) == 0 {
+				return nil, errors.New(fmt.Sprintf("withdrawal %d in block %d pays %s wei from builder %d to the pool, "+
+					"which matches the builder payment of slot %d the oracle judged unpaid. That verdict was wrong, "+
+					"fix it before processing on", withdrawal.Index, fullBlock.GetBlockNumber(), amountWei, builderIndex, unpaid.Slot))
+			}
+		}
+
+		donations = append(donations, &BuilderWithdrawalDonation{
+			Slot:            fullBlock.GetSlotUint64(),
+			Block:           fullBlock.GetBlockNumber(),
+			WithdrawalIndex: uint64(withdrawal.Index),
+			BuilderIndex:    builderIndex,
+			AmountWei:       amountWei,
+		})
 	}
 
 	or.state.InFlightBuilderPayments = remaining
@@ -105,7 +127,71 @@ func (or *Oracle) settleArrivedBuilderPayments(fullBlock *FullBlock) error {
 			"ArrivalBlock": fullBlock.GetBlockNumber(),
 		}).Info("Builder payment reached the pool")
 	}
-	return nil
+	return donations, nil
+}
+
+// Shares among the eligible validators the builder withdrawals to the pool that
+// paid no credited payment, exactly as a donation, and records them. That ETH
+// is in the pool, so leaving it unallocated would lock it forever. Each one is
+// logged as a warning and counted in a metric to alert on, since none is
+// expected and each deserves a look.
+func (or *Oracle) handleBuilderWithdrawalDonations(donations []*BuilderWithdrawalDonation) {
+	for _, donation := range donations {
+		or.increaseAllPendingRewards(donation.AmountWei)
+		or.state.BuilderWithdrawalDonations = append(or.state.BuilderWithdrawalDonations, donation)
+		metrics.UnexpectedBuilderWithdrawals.Inc()
+		log.WithFields(log.Fields{
+			"Slot":            donation.Slot,
+			"BlockNumber":     donation.Block,
+			"BuilderIndex":    donation.BuilderIndex,
+			"AmountWei":       donation.AmountWei,
+			"WithdrawalIndex": donation.WithdrawalIndex,
+			"Type":            "BuilderWithdrawalDonation",
+		}).Warn("[Reward] Builder withdrawal to the pool paid no credited builder payment, shared as a donation")
+	}
+}
+
+// How long a builder payment to the pool judged unpaid is remembered, counted
+// from its slot. Had it been paid after all, the protocol would have queued its
+// withdrawal at the next beacon block if its payload was included, or at the
+// end of the epoch after its own if withheld. Queued builder withdrawals come
+// first in every execution payload, up to 15 each, and at most one is queued
+// per slot, so the queue only lags while payloads are missing: such a payment
+// arrives within about two epochs plus any run of empty slots.
+//
+// Eight epochs leaves six of margin over that, twice the late payment warning.
+// A longer window would mostly catch other withdrawals of the same builder and
+// amount, like its exit, and stop the oracle for nothing. It also bounds the
+// state: at most one entry per slot, and in practice only the rare bids to the
+// pool the protocol dropped.
+const unpaidBuilderPaymentWindowSlots = 8 * 32
+
+// Remembers a builder payment to the pool the oracle judged unpaid, see
+// unpaidBuilderPaymentWindowSlots
+func (or *Oracle) rememberUnpaidBuilderPayment(payment *BuilderPayment) {
+	or.state.RecentUnpaidBuilderPayments = append(or.state.RecentUnpaidBuilderPayments, payment)
+	log.WithFields(log.Fields{
+		"Slot":          payment.Slot,
+		"ProposerIndex": payment.ProposerIndex,
+		"BuilderIndex":  payment.BuilderIndex,
+		"AmountWei":     payment.AmountWei,
+	}).Info("Builder payment to the pool not paid by the protocol, not credited")
+}
+
+// Forgets the unpaid builder payments whose window ends with the slot just
+// processed. So a withdrawal is checked against each payment judged unpaid in
+// the window slots after it, see settleArrivedBuilderPayments
+func (or *Oracle) forgetOldUnpaidBuilderPayments(processedSlot uint64) {
+	if len(or.state.RecentUnpaidBuilderPayments) == 0 {
+		return
+	}
+	recent := make([]*BuilderPayment, 0, len(or.state.RecentUnpaidBuilderPayments))
+	for _, payment := range or.state.RecentUnpaidBuilderPayments {
+		if processedSlot < payment.Slot+unpaidBuilderPaymentWindowSlots {
+			recent = append(recent, payment)
+		}
+	}
+	or.state.RecentUnpaidBuilderPayments = recent
 }
 
 // A builder payment reaches the pool within about two epochs of its slot: in

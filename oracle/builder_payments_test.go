@@ -1,6 +1,7 @@
 package oracle
 
 import (
+	"encoding/json"
 	"math/big"
 	"strings"
 	"testing"
@@ -11,10 +12,12 @@ import (
 	"github.com/attestantio/go-eth2-client/spec/gloas"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/dappnode/mev-sp-oracle/contract"
+	"github.com/dappnode/mev-sp-oracle/metrics"
 	"github.com/dappnode/mev-sp-oracle/utils"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	log "github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/require"
@@ -85,13 +88,20 @@ func Test_SettleArrivedBuilderPayments(t *testing.T) {
 		return gloasScenario{builder: gloas.BuilderIndexSelfBuild, bidFeeRecipient: testPoolAddress, included: true,
 			payloadFeeRecipient: testBuilderAddress, withdrawals: withdrawals}.block(t)
 	}
+	// Settles expecting every builder withdrawal to the pool to match a payment
+	settles := func(t *testing.T, oracle *Oracle, fullBlock *FullBlock) {
+		t.Helper()
+		donations, err := oracle.settleArrivedBuilderPayments(fullBlock)
+		require.NoError(t, err)
+		require.Empty(t, donations)
+	}
 
 	t.Run("settles the arrived payment only", func(t *testing.T) {
 		oracle := gloasTestOracle(t)
 		first, second := inFlightPayment(10, 42, 48_200_000), inFlightPayment(11, 7, 31_000_000)
 		oracle.state.InFlightBuilderPayments = []*BuilderPayment{first, second}
 
-		require.NoError(t, oracle.settleArrivedBuilderPayments(blockPaying(t, builderWithdrawal(7, testPoolAddress, 31_000_000))))
+		settles(t, oracle, blockPaying(t, builderWithdrawal(7, testPoolAddress, 31_000_000)))
 		require.Equal(t, []*BuilderPayment{first}, oracle.state.InFlightBuilderPayments)
 	})
 
@@ -99,8 +109,8 @@ func Test_SettleArrivedBuilderPayments(t *testing.T) {
 		oracle := gloasTestOracle(t)
 		oracle.state.InFlightBuilderPayments = []*BuilderPayment{inFlightPayment(10, 42, 48_200_000), inFlightPayment(11, 7, 31_000_000)}
 
-		require.NoError(t, oracle.settleArrivedBuilderPayments(blockPaying(t,
-			builderWithdrawal(42, testPoolAddress, 48_200_000), builderWithdrawal(7, testPoolAddress, 31_000_000))))
+		settles(t, oracle, blockPaying(t,
+			builderWithdrawal(42, testPoolAddress, 48_200_000), builderWithdrawal(7, testPoolAddress, 31_000_000)))
 		require.Empty(t, oracle.state.InFlightBuilderPayments)
 		require.Zero(t, oracle.inFlightBuilderPaymentsWei().Sign())
 	})
@@ -109,7 +119,7 @@ func Test_SettleArrivedBuilderPayments(t *testing.T) {
 		oracle := gloasTestOracle(t)
 		oracle.state.InFlightBuilderPayments = []*BuilderPayment{inFlightPayment(10, 42, 1_000), inFlightPayment(11, 42, 1_000)}
 
-		require.NoError(t, oracle.settleArrivedBuilderPayments(blockPaying(t, builderWithdrawal(42, testPoolAddress, 1_000))))
+		settles(t, oracle, blockPaying(t, builderWithdrawal(42, testPoolAddress, 1_000)))
 		require.Len(t, oracle.state.InFlightBuilderPayments, 1)
 	})
 
@@ -118,27 +128,69 @@ func Test_SettleArrivedBuilderPayments(t *testing.T) {
 		payment := inFlightPayment(10, 42, 48_200_000)
 		oracle.state.InFlightBuilderPayments = []*BuilderPayment{payment}
 
-		require.NoError(t, oracle.settleArrivedBuilderPayments(blockPaying(t,
-			builderWithdrawal(42, testBuilderAddress, 48_200_000), validatorWithdrawal(42, testPoolAddress, 48_200_000))))
+		settles(t, oracle, blockPaying(t,
+			builderWithdrawal(42, testBuilderAddress, 48_200_000), validatorWithdrawal(42, testPoolAddress, 48_200_000)))
 		require.Equal(t, []*BuilderPayment{payment}, oracle.state.InFlightBuilderPayments)
 	})
 
 	t.Run("zero amount withdrawals move nothing and are ignored", func(t *testing.T) {
 		oracle := gloasTestOracle(t)
-		require.NoError(t, oracle.settleArrivedBuilderPayments(blockPaying(t, builderWithdrawal(42, testPoolAddress, 0))))
+		settles(t, oracle, blockPaying(t, builderWithdrawal(42, testPoolAddress, 0)))
 		require.Empty(t, oracle.state.InFlightBuilderPayments)
 	})
 
-	t.Run("a payment never credited is rejected without touching the state", func(t *testing.T) {
+	t.Run("a payment never credited is returned as a donation", func(t *testing.T) {
 		oracle := gloasTestOracle(t)
 		payment := inFlightPayment(10, 42, 48_200_000)
 		oracle.state.InFlightBuilderPayments = []*BuilderPayment{payment}
 
+		// The first one matches, the second does not
+		unexpected := builderWithdrawal(42, testPoolAddress, 1)
+		unexpected.Index = 9876
+		fullBlock := blockPaying(t, builderWithdrawal(42, testPoolAddress, 48_200_000), unexpected)
+		donations, err := oracle.settleArrivedBuilderPayments(fullBlock)
+		require.NoError(t, err)
+		require.Equal(t, []*BuilderWithdrawalDonation{{Slot: testProposalSlot, Block: 5000, WithdrawalIndex: 9876,
+			BuilderIndex: 42, AmountWei: utils.GweiToWei(1)}}, donations)
+		require.Empty(t, oracle.state.InFlightBuilderPayments)
+		// Only shared once handled, see handleBuilderWithdrawalDonations
+		require.Empty(t, oracle.state.BuilderWithdrawalDonations)
+	})
+
+	t.Run("a payment judged unpaid is rejected without touching the state", func(t *testing.T) {
+		oracle := gloasTestOracle(t)
+		payment := inFlightPayment(10, 42, 48_200_000)
+		unpaid := &BuilderPayment{Slot: 11, ProposerIndex: 1, BuilderIndex: 7, AmountWei: utils.GweiToWei(31_000_000)}
+		oracle.state.InFlightBuilderPayments = []*BuilderPayment{payment}
+		oracle.state.RecentUnpaidBuilderPayments = []*BuilderPayment{unpaid}
+
 		// The first one matches, but the slot is rejected as a whole
-		err := oracle.settleArrivedBuilderPayments(blockPaying(t,
-			builderWithdrawal(42, testPoolAddress, 48_200_000), builderWithdrawal(42, testPoolAddress, 1)))
-		require.ErrorContains(t, err, "no such builder payment was credited")
+		_, err := oracle.settleArrivedBuilderPayments(blockPaying(t,
+			builderWithdrawal(42, testPoolAddress, 48_200_000), builderWithdrawal(7, testPoolAddress, 31_000_000)))
+		require.ErrorContains(t, err, "matches the builder payment of slot 11 the oracle judged unpaid")
 		require.Equal(t, []*BuilderPayment{payment}, oracle.state.InFlightBuilderPayments)
+		require.Equal(t, []*BuilderPayment{unpaid}, oracle.state.RecentUnpaidBuilderPayments)
+	})
+
+	t.Run("a payment in flight is matched before an unpaid one", func(t *testing.T) {
+		oracle := gloasTestOracle(t)
+		oracle.state.InFlightBuilderPayments = []*BuilderPayment{inFlightPayment(12, 7, 31_000_000)}
+		oracle.state.RecentUnpaidBuilderPayments = []*BuilderPayment{
+			{Slot: 11, ProposerIndex: 1, BuilderIndex: 7, AmountWei: utils.GweiToWei(31_000_000)}}
+
+		settles(t, oracle, blockPaying(t, builderWithdrawal(7, testPoolAddress, 31_000_000)))
+		require.Empty(t, oracle.state.InFlightBuilderPayments)
+	})
+
+	t.Run("an unpaid payment of another builder or amount does not match", func(t *testing.T) {
+		oracle := gloasTestOracle(t)
+		oracle.state.RecentUnpaidBuilderPayments = []*BuilderPayment{
+			{Slot: 11, ProposerIndex: 1, BuilderIndex: 7, AmountWei: utils.GweiToWei(31_000_000)}}
+
+		donations, err := oracle.settleArrivedBuilderPayments(blockPaying(t,
+			builderWithdrawal(8, testPoolAddress, 31_000_000), builderWithdrawal(7, testPoolAddress, 31_000_001)))
+		require.NoError(t, err)
+		require.Len(t, donations, 2)
 	})
 }
 
@@ -303,6 +355,7 @@ func Test_StateHash_BuilderPaymentFields(t *testing.T) {
 		rawBytes, err := serializeStateWithHash(newState(oracle))
 		require.NoError(t, err)
 		require.NotContains(t, string(rawBytes), "builder_payment")
+		require.NotContains(t, string(rawBytes), "builder_withdrawal")
 
 		found, err := oracle.LoadFromBytes(rawBytes)
 		require.NoError(t, err)
@@ -322,6 +375,33 @@ func Test_StateHash_BuilderPaymentFields(t *testing.T) {
 		require.True(t, found)
 		require.Equal(t, big.NewInt(3), oracle.state.ProposedBlocks[0].BuilderPaymentWei)
 		require.Equal(t, utils.GweiToWei(48_200_000), oracle.state.InFlightBuilderPayments[0].AmountWei)
+	})
+
+	t.Run("state with unpaid builder payments and builder withdrawal donations", func(t *testing.T) {
+		oracle := testOracle(Hoodi, 500)
+		state := newState(oracle)
+		unpaid := &BuilderPayment{Slot: 11, ProposerIndex: 1, BuilderIndex: 7, AmountWei: utils.GweiToWei(31_000_000)}
+		donation := &BuilderWithdrawalDonation{Slot: 12, Block: 10, WithdrawalIndex: 777, BuilderIndex: 42, AmountWei: utils.GweiToWei(5)}
+		state.RecentUnpaidBuilderPayments = []*BuilderPayment{unpaid}
+		state.BuilderWithdrawalDonations = []*BuilderWithdrawalDonation{donation}
+		rawBytes, err := serializeStateWithHash(state)
+		require.NoError(t, err)
+
+		found, err := oracle.LoadFromBytes(rawBytes)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, []*BuilderPayment{unpaid}, oracle.state.RecentUnpaidBuilderPayments)
+		require.Equal(t, []*BuilderWithdrawalDonation{donation}, oracle.state.BuilderWithdrawalDonations)
+	})
+
+	t.Run("emptied lists are omitted again", func(t *testing.T) {
+		oracle := testOracle(Hoodi, 500)
+		state := newState(oracle)
+		state.InFlightBuilderPayments = []*BuilderPayment{}
+		state.RecentUnpaidBuilderPayments = []*BuilderPayment{}
+		rawBytes, err := serializeStateWithHash(state)
+		require.NoError(t, err)
+		require.NotContains(t, string(rawBytes), "builder_payment")
 	})
 }
 
@@ -365,4 +445,158 @@ func Test_WarnAboutLateBuilderPayments(t *testing.T) {
 	require.Equal(t, 1, countWarnings(1152))
 	require.Equal(t, 0, countWarnings(1153))
 	require.Equal(t, 2, countWarnings(1248))
+}
+
+// A builder withdrawal to the pool that pays no credited payment is shared
+// exactly as a donation of the same amount would be, recorded, logged as a
+// warning and counted, and both reconciliations still hold to the wei
+func Test_AdvanceStateToNextSlot_UnexpectedBuilderWithdrawalIsADonation(t *testing.T) {
+	hook := logtest.NewGlobal()
+	defer hook.Reset()
+
+	subscribe := func(oracle *Oracle) {
+		for i := uint64(1); i <= 3; i++ {
+			oracle.addSubscription(i, "0x1111111111111111111111111111111111111111", "0x")
+		}
+	}
+	donationGwei := uint64(1_234_567_891)
+	donationWei := utils.GweiToWei(donationGwei)
+	unexpected := builderWithdrawal(42, testPoolAddress, donationGwei)
+	unexpected.Index = 777
+
+	// A slot of a proposer not in the pool, whose payload carries the withdrawal
+	slotWith := func(withdrawals []*capella.Withdrawal) *FullBlock {
+		return gloasScenario{builder: 43, bidValueGwei: 1, bidFeeRecipient: testBuilderAddress, included: true,
+			payloadFeeRecipient: testBuilderAddress, withdrawals: withdrawals}.block(t)
+	}
+
+	oracle := gloasTestOracle(t)
+	subscribe(oracle)
+	countBefore := testutil.ToFloat64(metrics.UnexpectedBuilderWithdrawals)
+	_, err := oracle.AdvanceStateToNextSlot(slotWith([]*capella.Withdrawal{unexpected}))
+	require.NoError(t, err)
+
+	// The same slot, with an EtherReceived donation of the same amount instead
+	twin := gloasTestOracle(t)
+	subscribe(twin)
+	_, err = twin.AdvanceStateToNextSlot(slotWith(nil))
+	require.NoError(t, err)
+	twin.handleDonations([]*contract.ContractEtherReceived{{DonationAmount: new(big.Int).Set(donationWei)}})
+
+	require.Equal(t, twin.state.PoolAccumulatedFees, oracle.state.PoolAccumulatedFees)
+	require.Positive(t, oracle.state.PoolAccumulatedFees.Sign())
+	for index, validator := range twin.state.Validators {
+		require.Equal(t, validator.PendingRewardsWei, oracle.state.Validators[index].PendingRewardsWei)
+		require.Positive(t, validator.PendingRewardsWei.Sign())
+	}
+
+	require.Equal(t, []*BuilderWithdrawalDonation{{Slot: testProposalSlot, Block: 5000, WithdrawalIndex: 777,
+		BuilderIndex: 42, AmountWei: donationWei}}, oracle.state.BuilderWithdrawalDonations)
+	// It has no event nor tx, so it is not mixed with the EtherReceived ones
+	require.Empty(t, oracle.state.Donations)
+	require.Empty(t, oracle.state.EtherReceivedEvents)
+
+	require.Equal(t, countBefore+1, testutil.ToFloat64(metrics.UnexpectedBuilderWithdrawals))
+
+	warned := false
+	for _, entry := range hook.AllEntries() {
+		if entry.Level == log.WarnLevel && entry.Data["Type"] == "BuilderWithdrawalDonation" {
+			warned = true
+			require.Equal(t, testProposalSlot, entry.Data["Slot"])
+			require.Equal(t, uint64(5000), entry.Data["BlockNumber"])
+			require.Equal(t, uint64(42), entry.Data["BuilderIndex"])
+			require.Equal(t, donationWei, entry.Data["AmountWei"])
+			require.Equal(t, uint64(777), entry.Data["WithdrawalIndex"])
+		}
+	}
+	require.True(t, warned, "the donation must be logged as a warning")
+
+	// The pool holds the withdrawal, and the oracle owes exactly that
+	require.NoError(t, oracle.RunOffchainReconciliation())
+	require.NoError(t, oracle.RunOnchainReconciliation(donationWei, nil))
+	require.ErrorContains(t, oracle.RunOnchainReconciliation(big.NewInt(0), nil), "dont match")
+}
+
+// A withdrawal that pays a builder payment the oracle judged unpaid proves the
+// verdict wrong: the oracle stops at that slot instead of calling it a
+// donation. Once the window is over, the same withdrawal is a donation
+func Test_AdvanceStateToNextSlot_WithdrawalOfAnUnpaidBuilderPayment(t *testing.T) {
+	newOracle := func(t *testing.T) *Oracle {
+		oracle := gloasTestOracle(t)
+		oracle.addSubscription(uint64(testProposer), "0x1111111111111111111111111111111111111111", "0x")
+
+		// The bid of this slot pays the pool, but the protocol cancelled it
+		_, err := oracle.AdvanceStateToNextSlot(gloasScenario{builder: 42, bidValueGwei: testBidValueGwei,
+			bidFeeRecipient: testPoolAddress, included: true, paymentCancelled: true,
+			payloadFeeRecipient: testBuilderAddress}.block(t))
+		require.NoError(t, err)
+		require.Empty(t, oracle.state.InFlightBuilderPayments)
+		require.Len(t, oracle.state.RecentUnpaidBuilderPayments, 1)
+		require.False(t, oracle.state.RecentUnpaidBuilderPayments[0].Paid)
+		return oracle
+	}
+	// The next slots: payloads of other builders, paying someone else
+	slot := func(slot uint64, withdrawals ...*capella.Withdrawal) *FullBlock {
+		return gloasScenario{slot: slot, builder: 43, bidValueGwei: 1, bidFeeRecipient: testBuilderAddress, included: true,
+			payloadFeeRecipient: testBuilderAddress, blockNumber: 5001, withdrawals: withdrawals}.block(t)
+	}
+	arrives := builderWithdrawal(42, testPoolAddress, testBidValueGwei)
+
+	t.Run("within the window the oracle stops", func(t *testing.T) {
+		oracle := newOracle(t)
+		before, err := json.Marshal(oracle.state)
+		require.NoError(t, err)
+
+		_, err = oracle.AdvanceStateToNextSlot(slot(testProposalSlot+1, arrives))
+		require.ErrorContains(t, err, "judged unpaid")
+
+		after, err := json.Marshal(oracle.state)
+		require.NoError(t, err)
+		require.JSONEq(t, string(before), string(after))
+	})
+
+	t.Run("at the end of the window the oracle stops", func(t *testing.T) {
+		oracle := newOracle(t)
+		last := testProposalSlot + unpaidBuilderPaymentWindowSlots
+		for s := testProposalSlot + 1; s < last; s++ {
+			_, err := oracle.AdvanceStateToNextSlot(slot(s))
+			require.NoError(t, err)
+		}
+		_, err := oracle.AdvanceStateToNextSlot(slot(last, arrives))
+		require.ErrorContains(t, err, "judged unpaid")
+	})
+
+	t.Run("after the window it is a donation", func(t *testing.T) {
+		oracle := newOracle(t)
+		last := testProposalSlot + unpaidBuilderPaymentWindowSlots
+		for s := testProposalSlot + 1; s <= last; s++ {
+			_, err := oracle.AdvanceStateToNextSlot(slot(s))
+			require.NoError(t, err)
+		}
+		// Forgotten once the last slot of its window is processed
+		require.Empty(t, oracle.state.RecentUnpaidBuilderPayments)
+
+		_, err := oracle.AdvanceStateToNextSlot(slot(last+1, arrives))
+		require.NoError(t, err)
+		require.Empty(t, oracle.state.RecentUnpaidBuilderPayments)
+		require.Len(t, oracle.state.BuilderWithdrawalDonations, 1)
+		require.NoError(t, oracle.RunOffchainReconciliation())
+		require.NoError(t, oracle.RunOnchainReconciliation(utils.GweiToWei(testBidValueGwei), nil))
+	})
+}
+
+func Test_ForgetOldUnpaidBuilderPayments(t *testing.T) {
+	oracle := gloasTestOracle(t)
+	older := &BuilderPayment{Slot: 1000, BuilderIndex: 42, AmountWei: big.NewInt(1)}
+	newer := &BuilderPayment{Slot: 1100, BuilderIndex: 7, AmountWei: big.NewInt(1)}
+	oracle.state.RecentUnpaidBuilderPayments = []*BuilderPayment{older, newer}
+
+	oracle.forgetOldUnpaidBuilderPayments(1000 + unpaidBuilderPaymentWindowSlots - 1)
+	require.Equal(t, []*BuilderPayment{older, newer}, oracle.state.RecentUnpaidBuilderPayments)
+
+	oracle.forgetOldUnpaidBuilderPayments(1000 + unpaidBuilderPaymentWindowSlots)
+	require.Equal(t, []*BuilderPayment{newer}, oracle.state.RecentUnpaidBuilderPayments)
+
+	oracle.forgetOldUnpaidBuilderPayments(1100 + unpaidBuilderPaymentWindowSlots)
+	require.Empty(t, oracle.state.RecentUnpaidBuilderPayments)
 }

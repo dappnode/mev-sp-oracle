@@ -56,6 +56,14 @@ You can also get the Merkle proofs of your withdrawal address as follows. They c
 curl localhost:7300/onchain/proof/0X_YOUR_WITHDRAWAL_ADDRESS
 ```
 
+The oracle also exposes Prometheus metrics on `--metrics-port`. One of them is worth an alert:
+
+| Metric | Meaning | Alert |
+| ------ | ------- | ----- |
+| `oracle_unexpected_builder_withdrawals_total` | From Gloas on, builder withdrawals to the pool that paid no builder payment the oracle credited. Each one is shared among the eligible validators as a donation, recorded in the state under `builder_withdrawal_donations` and logged as a warning with its slot, block, builder index, amount and withdrawal index. None is expected, a builder exiting with the pool as its execution address would cause one. | `increase(oracle_unexpected_builder_withdrawals_total[1h]) > 0` |
+
+The counter starts at zero on every restart and counts again any slot processed again, so look at the state and the warning logs to see each case.
+
 If someone you trust runs an oracle you can use the `--checkpoint-sync-url=http://ip_address:7300/state` flag. This will get the state from that oracle, and continue syncing from there. Useful to avoid having to sync everything, but requires trust in the endpoint provider.
 
 ## Tests

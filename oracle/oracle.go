@@ -183,8 +183,9 @@ func (or *Oracle) AdvanceStateToNextSlot(fullBlock *FullBlock) (uint64, error) {
 		return 0, errors.Wrap(err, "Error validating full block config")
 	}
 
-	// Builder payments credited in earlier slots may reach the pool in this one
-	err = or.settleArrivedBuilderPayments(fullBlock)
+	// Builder payments credited in earlier slots may reach the pool in this one.
+	// Builder withdrawals to the pool that pay none are shared as donations below
+	builderDonations, err := or.settleArrivedBuilderPayments(fullBlock)
 	if err != nil {
 		return 0, errors.Wrap(err, "Error settling builder payments")
 	}
@@ -236,11 +237,18 @@ func (or *Oracle) AdvanceStateToNextSlot(fullBlock *FullBlock) (uint64, error) {
 	}
 	or.warnAboutLateBuilderPayments(summarizedBlock.Slot)
 
+	// Not credited. Remembered for a while in case its withdrawal still arrives
+	if fullBlock.BuilderPayment != nil && !fullBlock.BuilderPayment.Paid {
+		or.rememberUnpaidBuilderPayment(fullBlock.BuilderPayment)
+	}
+	or.forgetOldUnpaidBuilderPayments(summarizedBlock.Slot)
+
 	// Handle unsubscriptions the last thing after distributing rewards
 	or.handleManualUnsubscriptions(fullBlock.Events.UnsubscribeValidator, fullBlock.ValidatorsUnsubs)
 
 	// Handle the donations from this block
 	or.handleDonations(blockDonations)
+	or.handleBuilderWithdrawalDonations(builderDonations)
 
 	// Manual bans/unbans should always be the last thing to be processed in each block, since
 	// we want to ensure they persist to the next block
@@ -943,6 +951,10 @@ func (or *Oracle) RunOffchainReconciliation() error {
 	}
 	for _, subs := range or.state.SubscriptionEvents {
 		assets.Add(assets, subs.SubscriptionCollateral)
+	}
+	// Reached the pool as withdrawals, without any event
+	for _, donation := range or.state.BuilderWithdrawalDonations {
+		assets.Add(assets, donation.AmountWei)
 	}
 	for _, block := range or.state.ProposedBlocks {
 		// Paid from the builder's deposit, without any event

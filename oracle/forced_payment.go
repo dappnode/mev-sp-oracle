@@ -54,7 +54,8 @@ func (o *Onchain) detectAnyPositionForcedMevPayment(b *FullBlock, opts ...retry.
 	inflow := unexplainedPoolInflow(new(big.Int).Sub(after, before), b.Events)
 	// From Gloas, builder payments reach the pool as withdrawals, without any
 	// event. They are matched to the credited payments when the slot is
-	// processed, see settleArrivedBuilderPayments
+	// processed, and any that matches none is shared as a donation, see
+	// settleArrivedBuilderPayments. Either way they are no forced payment
 	inflow.Sub(inflow, b.BuilderWithdrawalsWeiTo(o.PoolAddress))
 	if inflow.Sign() == 0 {
 		return nil

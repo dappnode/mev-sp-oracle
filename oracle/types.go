@@ -166,6 +166,19 @@ type BuilderPayment struct {
 	Paid bool `json:"paid"`
 }
 
+// A builder withdrawal to the pool that paid none of the builder payments the
+// oracle credited, eg the balance of an exiting builder whose execution
+// address is the pool. That ETH reached the pool, so it is shared among the
+// eligible validators as a donation. It is processed as a withdrawal of the
+// execution payload of Slot, and emits no event nor tx
+type BuilderWithdrawalDonation struct {
+	Slot            uint64   `json:"slot"`
+	Block           uint64   `json:"block"`
+	WithdrawalIndex uint64   `json:"withdrawal_index"`
+	BuilderIndex    uint64   `json:"builder_index"`
+	AmountWei       *big.Int `json:"amount_wei"`
+}
+
 type FullBlock struct {
 
 	// consensus data: duty (mandatory, who should propose the block)
@@ -272,6 +285,18 @@ type OracleState struct {
 	// RunOnchainReconciliation. Omitted when empty, so states saved before
 	// Gloas keep their hash
 	InFlightBuilderPayments []*BuilderPayment `json:"in_flight_builder_payments,omitempty"`
+
+	// Builder payments to the pool the oracle judged unpaid, kept for a while
+	// to catch a withdrawal that proves the verdict wrong. See
+	// unpaidBuilderPaymentWindowSlots. Omitted when empty, so states saved
+	// before Gloas keep their hash
+	RecentUnpaidBuilderPayments []*BuilderPayment `json:"recent_unpaid_builder_payments,omitempty"`
+
+	// Builder withdrawals to the pool that paid no builder payment the oracle
+	// credited, shared as donations. Unlike Donations they come with no event
+	// nor tx, so they are kept apart, see RunOffchainReconciliation. Omitted
+	// when empty, so states saved before Gloas keep their hash
+	BuilderWithdrawalDonations []*BuilderWithdrawalDonation `json:"builder_withdrawal_donations,omitempty"`
 
 	// Summarized versions of the blocks
 	ProposedBlocks []SummarizedBlock `json:"proposed_blocks"`

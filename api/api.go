@@ -350,6 +350,18 @@ func (m *ApiService) handleMemoryStatistics(w http.ResponseWriter, req *http.Req
 		}
 	}
 
+	// From Gloas, builder withdrawals to the pool that paid no credited payment
+	// are shared as donations too. They have no tx, so /memory/donations does
+	// not list them
+	for _, donation := range m.oracle.State().BuilderWithdrawalDonations {
+		totalDonationsWei.Add(totalDonationsWei, donation.AmountWei)
+		totalRewardsSentWei.Add(totalRewardsSentWei, donation.AmountWei)
+
+		if donation.Slot > limitSlot {
+			totalRewardsSent30DaysWei.Add(totalRewardsSent30DaysWei, donation.AmountWei)
+		}
+	}
+
 	rewardsPerValidatorPer30Days := big.NewInt(0)
 	totalValidatorsEarning := totalActive + totalYellowCard
 	if totalSubscribed != 0 {
