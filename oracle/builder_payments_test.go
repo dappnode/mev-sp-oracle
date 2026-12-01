@@ -604,3 +604,36 @@ func Test_ForgetOldUnpaidBuilderPayments(t *testing.T) {
 	oracle.forgetOldUnpaidBuilderPayments(1100 + unpaidBuilderPaymentWindowSlots)
 	require.Empty(t, oracle.state.RecentUnpaidBuilderPayments)
 }
+
+// The late builder payments are published every slot, not only once per
+// epoch like the warning
+func Test_UpdateLateBuilderPaymentsMetrics(t *testing.T) {
+	oracle := gloasTestOracle(t)
+	oracle.state.InFlightBuilderPayments = []*BuilderPayment{inFlightPayment(1000, 42, 48_200_000), inFlightPayment(1100, 7, 31_000_000)}
+
+	check := func(processedSlot uint64, count int, amountGwei uint64) {
+		t.Helper()
+		oracle.updateLateBuilderPaymentsMetrics(processedSlot)
+		require.Equal(t, float64(count), testutil.ToFloat64(metrics.LateBuilderPayments))
+		amount, _ := new(big.Float).SetInt(utils.GweiToWei(amountGwei)).Float64()
+		require.Equal(t, amount, testutil.ToFloat64(metrics.LateBuilderPaymentsWei))
+	}
+
+	check(1000+lateBuilderPaymentSlots, 0, 0)
+	check(1000+lateBuilderPaymentSlots+1, 1, 48_200_000)
+	check(1100+lateBuilderPaymentSlots+1, 2, 48_200_000+31_000_000)
+
+	// Back to zero once they arrive
+	oracle.state.InFlightBuilderPayments = nil
+	check(1100+lateBuilderPaymentSlots+2, 0, 0)
+
+	// Set by every processed slot
+	_, err := oracle.AdvanceStateToNextSlot(gloasScenario{builder: 43, bidValueGwei: 1, bidFeeRecipient: testBuilderAddress, included: true,
+		payloadFeeRecipient: testBuilderAddress}.block(t))
+	require.NoError(t, err)
+	oracle.state.InFlightBuilderPayments = []*BuilderPayment{inFlightPayment(1, 42, 5)}
+	_, err = oracle.AdvanceStateToNextSlot(gloasScenario{slot: testProposalSlot + 1, builder: 43, bidValueGwei: 1,
+		bidFeeRecipient: testBuilderAddress, included: true, payloadFeeRecipient: testBuilderAddress, blockNumber: 5001}.block(t))
+	require.NoError(t, err)
+	require.Equal(t, float64(1), testutil.ToFloat64(metrics.LateBuilderPayments))
+}

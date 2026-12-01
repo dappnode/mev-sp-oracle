@@ -45,6 +45,24 @@ var (
 		},
 	)
 
+	// Should stay at zero: they count as pool assets until they arrive, see
+	// the README
+	LateBuilderPayments = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "oracle",
+			Name:      "late_builder_payments",
+			Help:      "Builder payments to the pool credited more than 4 epochs ago that have not reached it yet",
+		},
+	)
+
+	LateBuilderPaymentsWei = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "oracle",
+			Name:      "late_builder_payments_wei",
+			Help:      "Total amount in wei of the builder payments counted by oracle_late_builder_payments",
+		},
+	)
+
 	KnownRootAndSlot = promauto.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: "oracle",

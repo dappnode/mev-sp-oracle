@@ -203,21 +203,43 @@ func (or *Oracle) forgetOldUnpaidBuilderPayments(processedSlot uint64) {
 // the oracle could never reach the one where a slow payment finally lands.
 const lateBuilderPaymentSlots = 4 * 32
 
+// Returns the builder payments still in flight long after their slot
+func (or *Oracle) lateBuilderPayments(processedSlot uint64) []*BuilderPayment {
+	late := make([]*BuilderPayment, 0)
+	for _, payment := range or.state.InFlightBuilderPayments {
+		if processedSlot > payment.Slot+lateBuilderPaymentSlots {
+			late = append(late, payment)
+		}
+	}
+	return late
+}
+
+// Publishes how many builder payments are late and their amount, every slot,
+// so an alert can fire on them. See lateBuilderPaymentSlots
+func (or *Oracle) updateLateBuilderPaymentsMetrics(processedSlot uint64) {
+	late := or.lateBuilderPayments(processedSlot)
+	lateWei := big.NewInt(0)
+	for _, payment := range late {
+		lateWei.Add(lateWei, payment.AmountWei)
+	}
+	metrics.LateBuilderPayments.Set(float64(len(late)))
+	lateWeiFloat, _ := new(big.Float).SetInt(lateWei).Float64()
+	metrics.LateBuilderPaymentsWei.Set(lateWeiFloat)
+}
+
 // Warns, once per epoch, about the builder payments still in flight long
 // after their slot
 func (or *Oracle) warnAboutLateBuilderPayments(processedSlot uint64) {
 	if processedSlot%constants.SlotsInEpoch != 0 {
 		return
 	}
-	for _, payment := range or.state.InFlightBuilderPayments {
-		if processedSlot > payment.Slot+lateBuilderPaymentSlots {
-			log.WithFields(log.Fields{
-				"Slot":          payment.Slot,
-				"BuilderIndex":  payment.BuilderIndex,
-				"AmountWei":     payment.AmountWei,
-				"SlotsInFlight": processedSlot - payment.Slot,
-			}).Warn("Builder payment credited long ago still has not reached the pool, check it was paid")
-		}
+	for _, payment := range or.lateBuilderPayments(processedSlot) {
+		log.WithFields(log.Fields{
+			"Slot":          payment.Slot,
+			"BuilderIndex":  payment.BuilderIndex,
+			"AmountWei":     payment.AmountWei,
+			"SlotsInFlight": processedSlot - payment.Slot,
+		}).Warn("Builder payment credited long ago still has not reached the pool, check it was paid")
 	}
 }
 

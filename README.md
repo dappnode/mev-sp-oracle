@@ -72,11 +72,12 @@ You can also get the Merkle proofs of your withdrawal address as follows. They c
 curl localhost:7300/onchain/proof/0X_YOUR_WITHDRAWAL_ADDRESS
 ```
 
-The oracle also exposes Prometheus metrics on `--metrics-port`. One of them is worth an alert:
+The oracle also exposes Prometheus metrics on `--metrics-port`. These are worth an alert:
 
 | Metric | Meaning | Alert |
 | ------ | ------- | ----- |
 | `oracle_unexpected_builder_withdrawals_total` | From Gloas on, builder withdrawals to the pool that paid no builder payment the oracle credited. Each one is shared among the eligible validators as a donation, recorded in the state under `builder_withdrawal_donations` and logged as a warning with its slot, block, builder index, amount and withdrawal index. None is expected, a builder exiting with the pool as its execution address would cause one. | `increase(oracle_unexpected_builder_withdrawals_total[1h]) > 0` |
+| `oracle_late_builder_payments`, `oracle_late_builder_payments_wei` | From Gloas on, how many builder payments to the pool, and how much wei, were credited more than 4 epochs ago and have not reached the pool yet. They normally arrive within about 2 epochs. Until they do, the onchain reconciliation counts them as pool assets, so one that never arrives would hide that the pool lacks it. The oracle only warns about them in its logs, once per epoch, and keeps processing. Updated every processed slot. | `oracle_late_builder_payments > 0` |
 
 The counter starts at zero on every restart and counts again any slot processed again, so look at the state and the warning logs to see each case.
 
