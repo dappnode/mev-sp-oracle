@@ -192,10 +192,21 @@ func Test_GetProposerTip_Errors(t *testing.T) {
 	})
 
 	t.Run("fee cap below base fee", func(t *testing.T) {
-		// The capped dynamic fee tx pays at most 12 gwei
-		fullBlock := blockWithReceipts(t, txs, 20*gwei, sumGasUsed(txs))
-		_, err := fullBlock.GetProposerTip()
-		require.ErrorContains(t, err, "could not get effective tip")
+		// The capped dynamic fee tx pays at most 12 gwei. Alone in the block,
+		// so no other tx fails first
+		capped := txs[3:4]
+		require.Equal(t, uint8(types.DynamicFeeTxType), capped[0].tx.Type())
+		require.Equal(t, big.NewInt(12*gwei), capped[0].tx.GasFeeCap())
+
+		fullBlock := blockWithReceipts(t, capped, 12*gwei, sumGasUsed(capped))
+		tip, err := fullBlock.GetProposerTip()
+		require.NoError(t, err)
+		require.Zero(t, tip.Sign())
+
+		fullBlock = blockWithReceipts(t, capped, 12*gwei+1, sumGasUsed(capped))
+		tip, err = fullBlock.GetProposerTip()
+		require.ErrorContains(t, err, "could not get effective tip of tx "+capped[0].tx.Hash().String())
+		require.Nil(t, tip)
 	})
 }
 

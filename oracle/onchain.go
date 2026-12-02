@@ -121,8 +121,8 @@ func NewOnchain(cliCfg *config.CliConfig, updaterKey *ecdsa.PrivateKey) (*Onchai
 		" DepositContract: ", "0x"+hex.EncodeToString(depositContract.Data.Address[:]))
 
 	if depositContract.Data.ChainID != uint64(chainId.Int64()) {
-		return nil, errors.Wrap(err, fmt.Sprintf("Consensus and execution clients are not connected to the same chain %d vs %d",
-			depositContract.Data.ChainID, chainId))
+		// err is nil here, and wrapping a nil error returns nil
+		return nil, chainMismatchError(depositContract.Data.ChainID, chainId)
 	}
 
 	// Print sync status of consensus and execution client
@@ -282,6 +282,12 @@ func (o *Onchain) GetConsensusBlockAtSlot(slot uint64, opts ...retry.Option) (*s
 		return nil, errors.New("Could not fetch block at slot " + slotStr + ": " + err.Error())
 	}
 	return signedBeaconBlock.Data, err
+}
+
+// The error for consensus and execution clients that are on different chains
+func chainMismatchError(consensusChainId uint64, executionChainId *big.Int) error {
+	return errors.New(fmt.Sprintf("Consensus and execution clients are not connected to the same chain %d vs %d",
+		consensusChainId, executionChainId))
 }
 
 // Whether the beacon node answered with HTTP status 404, which for a block

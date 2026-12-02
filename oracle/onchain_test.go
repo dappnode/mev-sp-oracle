@@ -653,3 +653,9 @@ func Test_GetPendingConsolidations_TimesOut(t *testing.T) {
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), "secret")
 }
+
+// Used to wrap a nil error, which returned no error at all
+func Test_ChainMismatchError(t *testing.T) {
+	err := chainMismatchError(HoodiChainId, new(big.Int).SetUint64(MainnetChainId))
+	require.ErrorContains(t, err, "not connected to the same chain 560048 vs 1")
+}
