@@ -191,7 +191,9 @@ func (b *FullBlock) SetConsensusBlock(consensusBlock *spec.VersionedSignedBeacon
 	} else if consensusBlock.Fulu != nil {
 		proposerIndex = uint64(consensusBlock.Fulu.Message.ProposerIndex)
 	} else {
-		log.Fatal("Block was empty, cant get proposer index")
+		// go-eth2-client can decode blocks of forks this release has no rules for
+		log.Fatal("Beacon block at slot ", uint64(cBlockSlot), " is of version ", consensusBlock.Version.String(),
+			", which this release of the oracle does not support. Cant get proposer index")
 	}
 
 	// Sanity check
