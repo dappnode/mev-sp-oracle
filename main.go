@@ -98,6 +98,12 @@ func main() {
 		log.Fatal("Could not create new onchain object: ", err)
 	}
 
+	// The oracle and the beacon node must agree on when Gloas forks
+	err = onchain.CheckGloasForkSchedule()
+	if err != nil {
+		log.Fatal("Gloas fork check failed: ", err)
+	}
+
 	if !cliCfg.DryRun {
 		log.Info("Checking if configured address ", updaterAddress.String(), " is whitelisted to update the contract")
 		isWhitelisted, err := onchain.IsAddressWhitelisted(updaterAddress)
@@ -253,10 +259,13 @@ func mainLoop(oracleInstance *oracle.Oracle, onchain *oracle.Onchain, cfg *oracl
 
 		finalizedSlot := uint64(finalizedBlockHeader.Header.Message.Slot)
 
-		if finalizedSlot >= oracleInstance.State().NextSlotToProcess {
+		// From Gloas on, a slot is only settled some time after it is finalized
+		latestSettledSlot := oracle.LatestSettledSlot(onchain.ChainId, finalizedSlot)
+
+		if oracleInstance.State().NextSlotToProcess <= latestSettledSlot {
 
 			// Fetch block information
-			fullBlock := onchain.FetchFullBlock(oracleInstance.State().NextSlotToProcess, oracleInstance)
+			fullBlock := onchain.FetchFullBlock(oracleInstance.State().NextSlotToProcess, finalizedSlot, oracleInstance)
 
 			// Process the block
 			processedSlot, err := oracleInstance.AdvanceStateToNextSlot(fullBlock)

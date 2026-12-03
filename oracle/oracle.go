@@ -183,6 +183,13 @@ func (or *Oracle) AdvanceStateToNextSlot(fullBlock *FullBlock) (uint64, error) {
 		return 0, errors.Wrap(err, "Error validating full block config")
 	}
 
+	// Builder payments credited in earlier slots may reach the pool in this one.
+	// Builder withdrawals to the pool that pay none are shared as donations below
+	builderDonations, err := or.settleArrivedBuilderPayments(fullBlock)
+	if err != nil {
+		return 0, errors.Wrap(err, "Error settling builder payments")
+	}
+
 	// Full block is too heavy to be stored in the state, so we summarize it
 	summarizedBlock := fullBlock.SummarizedBlock(or, or.cfg.PoolAddress)
 
@@ -194,6 +201,7 @@ func (or *Oracle) AdvanceStateToNextSlot(fullBlock *FullBlock) (uint64, error) {
 
 	// Get donations to the pool in this block
 	blockDonations := fullBlock.GetDonations(or.cfg.PoolAddress)
+	donatedTips := fullBlock.GetDonatedTips(or.cfg.PoolAddress)
 
 	// Store all events raw for trazability
 	or.state.SubscriptionEvents = append(or.state.SubscriptionEvents, fullBlock.Events.SubscribeValidator...)
@@ -224,11 +232,26 @@ func (or *Oracle) AdvanceStateToNextSlot(fullBlock *FullBlock) (uint64, error) {
 		or.handleBanValidator(summarizedBlock)
 	}
 
+	// Credited above, but only reaches the pool in a later slot
+	if summarizedBlock.BuilderPaymentWei != nil {
+		or.trackBuilderPayment(fullBlock.BuilderPayment)
+	}
+	or.warnAboutLateBuilderPayments(summarizedBlock.Slot)
+	or.updateLateBuilderPaymentsMetrics(summarizedBlock.Slot)
+
+	// Not credited. Remembered for a while in case its withdrawal still arrives
+	if fullBlock.BuilderPayment != nil && !fullBlock.BuilderPayment.Paid {
+		or.rememberUnpaidBuilderPayment(fullBlock.BuilderPayment)
+	}
+	or.forgetOldUnpaidBuilderPayments(summarizedBlock.Slot)
+
 	// Handle unsubscriptions the last thing after distributing rewards
 	or.handleManualUnsubscriptions(fullBlock.Events.UnsubscribeValidator, fullBlock.ValidatorsUnsubs)
 
 	// Handle the donations from this block
 	or.handleDonations(blockDonations)
+	or.handleBuilderWithdrawalDonations(builderDonations)
+	or.handleTipDonation(summarizedBlock, donatedTips)
 
 	// Manual bans/unbans should always be the last thing to be processed in each block, since
 	// we want to ensure they persist to the next block
@@ -251,7 +274,8 @@ func (or *Oracle) AdvanceStateToNextSlot(fullBlock *FullBlock) (uint64, error) {
 	processedSlot := or.state.NextSlotToProcess
 	or.state.LatestProcessedSlot = processedSlot
 	or.state.NextSlotToProcess++
-	if summarizedBlock.BlockType != MissedProposal {
+	// Missed and empty slots have no execution block
+	if fullBlock.HasExecutionPayload() {
 		or.state.LatestProcessedBlock = summarizedBlock.Block
 	}
 	return processedSlot, nil
@@ -897,12 +921,19 @@ func (or *Oracle) RunOnchainReconciliation(
 
 	log.Info("[Reconciliation] Total pool balance (what we have): ", contractBalanceWei)
 
-	if totalLiabilities.Cmp(contractBalanceWei) != 0 {
-		return errors.New(fmt.Sprintf("[Reconciliation] Liabilities and balance dont match: %d vs %d",
-			totalLiabilities, contractBalanceWei))
+	// Builder payments already credited but not in the pool yet. The pool
+	// will hold them once their withdrawal is processed
+	inFlight := or.inFlightBuilderPaymentsWei()
+	assets := new(big.Int).Add(contractBalanceWei, inFlight)
+
+	log.Info("[Reconciliation] Builder payments on their way to the pool: ", inFlight)
+
+	if totalLiabilities.Cmp(assets) != 0 {
+		return errors.New(fmt.Sprintf("[Reconciliation] Liabilities and balance dont match: %d vs %d (balance %d + in flight %d)",
+			totalLiabilities, assets, contractBalanceWei, inFlight))
 	}
 
-	log.Info("[Reconciliation] Success! Liabilities and balance match: ", totalLiabilities, " vs ", contractBalanceWei)
+	log.Info("[Reconciliation] Success! Liabilities and balance match: ", totalLiabilities, " vs ", assets)
 
 	return nil
 }
@@ -924,9 +955,25 @@ func (or *Oracle) RunOffchainReconciliation() error {
 	for _, subs := range or.state.SubscriptionEvents {
 		assets.Add(assets, subs.SubscriptionCollateral)
 	}
-	for _, vanilaBlock := range or.state.ProposedBlocks {
-		if vanilaBlock.RewardType == VanilaBlock {
-			assets.Add(assets, vanilaBlock.Reward)
+	// Reached the pool as withdrawals, without any event
+	for _, donation := range or.state.BuilderWithdrawalDonations {
+		assets.Add(assets, donation.AmountWei)
+	}
+	// Tips reach the pool without any event
+	for _, donation := range or.state.TipDonations {
+		assets.Add(assets, donation.AmountWei)
+	}
+	for _, block := range or.state.ProposedBlocks {
+		// Paid from the builder's deposit, without any event
+		executionReward := block.Reward
+		if block.BuilderPaymentWei != nil {
+			assets.Add(assets, block.BuilderPaymentWei)
+			executionReward = new(big.Int).Sub(block.Reward, block.BuilderPaymentWei)
+		}
+		// Tips reach the pool without any event either. MEV paid through the
+		// execution payload is already counted with the EtherReceived events
+		if block.RewardType == VanilaBlock {
+			assets.Add(assets, executionReward)
 		}
 	}
 
@@ -1068,6 +1115,28 @@ func (or *Oracle) handleDonations(donations []*contract.ContractEtherReceived) {
 			"TxHash":      donation.Raw.TxHash.String(),
 		}).Info("[Reward]")
 	}
+}
+
+// Shares among the eligible validators the tips a payload sent to the pool in a
+// slot whose bid paid another address, exactly as a donation, and records them
+func (or *Oracle) handleTipDonation(block SummarizedBlock, tips *big.Int) {
+	if tips.Sign() == 0 {
+		return
+	}
+	or.increaseAllPendingRewards(tips)
+	or.state.TipDonations = append(or.state.TipDonations, &TipDonation{
+		Slot:          block.Slot,
+		Block:         block.Block,
+		ProposerIndex: block.ValidatorIndex,
+		AmountWei:     new(big.Int).Set(tips),
+	})
+	log.WithFields(log.Fields{
+		"Slot":        block.Slot,
+		"BlockNumber": block.Block,
+		"ValIndex":    block.ValidatorIndex,
+		"RewardWei":   tips,
+		"Type":        "TipDonation",
+	}).Info("[Reward] Bid paid another address, the tips its payload sent to the pool are shared as a donation")
 }
 
 // Handles a correct block proposal into the pool

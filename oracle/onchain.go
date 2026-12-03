@@ -965,9 +965,11 @@ func (o *Onchain) GetPoolEthBalance(blockNumber *big.Int, opts ...retry.Option) 
 // read the block computes the same result, now and on any future resync.
 //
 // Note it does not model beacon chain withdrawals credited to the pool address.
-// That cannot happen with the current pool contract, and if it ever did the
-// result would be an unexpected value that fails the exact match below, which
-// is the safe direction: it never turns a missing payment into a valid one.
+// From Gloas, builder withdrawals arrive that way, and DetectForcedMevPayment
+// subtracts them: settleArrivedBuilderPayments accounts for each of them, as a
+// credited payment or as a donation. Any other withdrawal to the pool would be
+// an unexpected value that fails the exact match, which is the safe direction:
+// it never turns a missing payment into a valid one.
 func unexplainedPoolInflow(balanceDelta *big.Int, events *Events) *big.Int {
 
 	explained := big.NewInt(0)
@@ -1047,8 +1049,11 @@ func (o *Onchain) GetAddressEthBalance(account common.Address, opts ...retry.Opt
 // proposing the block at this slot is i) subscribed to the pool or ii) its reward
 // goes to the pool. This allows to fetch less information on the blocks that are
 // not relevant to the pool. If fetchAll is enabled, the whole content of the block
-// is fetched no matter what, just for debugging purposes, will slow down sync
-func (o *Onchain) FetchFullBlock(slot uint64, oracle *Oracle, opt ...bool) *FullBlock {
+// is fetched no matter what, just for debugging purposes, will slow down sync.
+// finalizedSlot is the finalized slot the slot was found settled against, see
+// LatestSettledSlot. From Gloas on, what happened to the slot is read from the
+// finalized beacon blocks after it, up to that one
+func (o *Onchain) FetchFullBlock(slot uint64, finalizedSlot uint64, oracle *Oracle, opt ...bool) *FullBlock {
 	var fetchAll bool
 	if len(opt) > 1 {
 		log.Fatal("invalid number of arguments, just one opt is allowed")
@@ -1094,6 +1099,13 @@ func (o *Onchain) FetchFullBlock(slot uint64, oracle *Oracle, opt ...bool) *Full
 		// Sanity check to ensure the block is the one we requested
 		if fullBlock.GetSlotUint64() != slot {
 			log.Fatal("slot does not match requested slot: ", fullBlock.GetSlotUint64(), " vs ", slot)
+		}
+
+		// From Gloas on, the beacon block carries a bid and the execution payload
+		// is published separately. An empty slot has no execution block, so
+		// there are no events, txs or receipts to fetch
+		if fullBlock.IsGloas() && !o.fetchGloasSlot(fullBlock, finalizedSlot) {
+			return fullBlock
 		}
 
 		etherReceived, err := o.GetEtherReceivedEvents(fullBlock.GetBlockNumber())

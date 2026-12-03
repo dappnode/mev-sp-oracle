@@ -36,6 +36,33 @@ var (
 		},
 	)
 
+	// Should stay at zero: any increase is worth an alert, see the README
+	UnexpectedBuilderWithdrawals = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "oracle",
+			Name:      "unexpected_builder_withdrawals_total",
+			Help:      "Builder withdrawals to the pool that paid no credited builder payment, shared as donations",
+		},
+	)
+
+	// Should stay at zero: they count as pool assets until they arrive, see
+	// the README
+	LateBuilderPayments = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "oracle",
+			Name:      "late_builder_payments",
+			Help:      "Builder payments to the pool credited more than 4 epochs ago that have not reached it yet",
+		},
+	)
+
+	LateBuilderPaymentsWei = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "oracle",
+			Name:      "late_builder_payments_wei",
+			Help:      "Total amount in wei of the builder payments counted by oracle_late_builder_payments",
+		},
+	)
+
 	KnownRootAndSlot = promauto.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: "oracle",

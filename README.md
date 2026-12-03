@@ -43,9 +43,26 @@ You need a consensus + execution client + point the oracle to Smooth mainnet con
 --dry-run
 ```
 
+### Glamsterdam (Gloas)
+
+From the Gloas fork on, the execution payload is no longer part of the beacon block (EIP-7732), and builder payments reach the pool as withdrawals. On top of the above, the nodes must:
+
+* Run a consensus client release that supports Gloas and serves `/eth/v1/beacon/execution_payload_envelopes/{block_id}` and `/eth/v1/beacon/states/{state_id}/builder_pending_payments`, for past slots too.
+* Keep running both nodes as archive nodes, as before: the oracle reads past beacon states and the pool balance at past execution blocks.
+* Serve `/eth/v2/debug/beacon/states/{state_id}` for past states. When the payload of a bid paying the pool was withheld, whether the protocol pays it depends on the total active balance, so the oracle fetches all active validators at the state the protocol decided it on, the last slot of the epoch after the bid's one. go-eth2-client does that by downloading the whole beacon state from that endpoint, which is large: hundreds of MB on mainnet.
+
+The oracle knows on which slot each chain forks. At startup it compares that slot with `GLOAS_FORK_EPOCH` from the consensus client's `/eth/v1/config/spec`, and refuses to start if they disagree, or if the client schedules a fork the oracle does not know about. If the client does not schedule it yet, the oracle warns while the fork is ahead, so the client can be upgraded in time.
+
+| Chain | Gloas fork epoch | First Gloas slot | Source |
+| ----- | ---------------- | ---------------- | ------ |
+| Hoodi | 143616 | 4595712 | [eth-clients/hoodi](https://github.com/eth-clients/hoodi/blob/main/metadata/config.yaml) |
+| Mainnet | not scheduled | - | - |
+
+A Gloas slot is processed once the last slot of the epoch after it is finalized, since only then is it known whether its execution payload was included and whether the protocol paid its bid. So an oracle in sync trails finality by about one epoch.
+
 The oracle exposes a REST API documented [here](https://github.com/dappnode/mev-sp-oracle/tree/main/api) that you can use to monitor its health, check your rewards, and calculate your Merkle proofs to claim your rewards. Note that this is optional and [smooth.dappnode.io](smooth.dappnode.io) is provided for convenience, but not needed, since a local hosted oracle can provide the same data.
 
-You can check the sync status. The `oracle_sync_distance_slots` indicates how far the oracle is behind the latest finalized slot, where 0 means totally in sync.
+You can check the sync status. The `oracle_sync_distance_slots` indicates how far the oracle is behind the latest slot it can process, where 0 means totally in sync. Before Gloas that is the latest finalized slot.
 
 ```
 curl localhost:7300/status
@@ -55,6 +72,15 @@ You can also get the Merkle proofs of your withdrawal address as follows. They c
 ```
 curl localhost:7300/onchain/proof/0X_YOUR_WITHDRAWAL_ADDRESS
 ```
+
+The oracle also exposes Prometheus metrics on `--metrics-port`. These are worth an alert:
+
+| Metric | Meaning | Alert |
+| ------ | ------- | ----- |
+| `oracle_unexpected_builder_withdrawals_total` | From Gloas on, builder withdrawals to the pool that paid no builder payment the oracle credited. Each one is shared among the eligible validators as a donation, recorded in the state under `builder_withdrawal_donations` and logged as a warning with its slot, block, builder index, amount and withdrawal index. None is expected, a builder exiting with the pool as its execution address would cause one. | `increase(oracle_unexpected_builder_withdrawals_total[1h]) > 0` |
+| `oracle_late_builder_payments`, `oracle_late_builder_payments_wei` | From Gloas on, how many builder payments to the pool, and how much wei, were credited more than 4 epochs ago and have not reached the pool yet. They normally arrive within about 2 epochs. Until they do, the onchain reconciliation counts them as pool assets, so one that never arrives would hide that the pool lacks it. The oracle only warns about them in its logs, once per epoch, and keeps processing. Updated every processed slot. | `oracle_late_builder_payments > 0` |
+
+The counter starts at zero on every restart and counts again any slot processed again, so look at the state and the warning logs to see each case.
 
 If someone you trust runs an oracle you can use the `--checkpoint-sync-url=http://ip_address:7300/state` flag. This will get the state from that oracle, and continue syncing from there. Useful to avoid having to sync everything, but requires trust in the endpoint provider.
 

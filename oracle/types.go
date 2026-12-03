@@ -7,6 +7,7 @@ import (
 	api "github.com/attestantio/go-eth2-client/api/v1"
 	v1 "github.com/attestantio/go-eth2-client/api/v1"
 	"github.com/attestantio/go-eth2-client/spec"
+	"github.com/attestantio/go-eth2-client/spec/gloas"
 	"github.com/dappnode/mev-sp-oracle/contract"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/pkg/errors"
@@ -148,6 +149,47 @@ type ForcedMevPayment struct {
 	BlockHash   string `json:"block_hash"`
 }
 
+// From Gloas on, a builder's bid promises a payment to the proposer's fee
+// recipient. The protocol takes it from the builder's deposit and pays it as a
+// withdrawal in a later execution payload, so it arrives without any tx or
+// event. Only payments to the pool are tracked.
+type BuilderPayment struct {
+	// Slot whose bid promised the payment, and who proposed it
+	Slot          uint64 `json:"slot"`
+	ProposerIndex uint64 `json:"proposer_index"`
+
+	BuilderIndex uint64   `json:"builder_index"`
+	AmountWei    *big.Int `json:"amount_wei"`
+
+	// False when the protocol dropped the payment: the payload was withheld
+	// and the beacon block got too few votes, or the proposer was slashed
+	Paid bool `json:"paid"`
+}
+
+// A builder withdrawal to the pool that paid none of the builder payments the
+// oracle credited, eg the balance of an exiting builder whose execution
+// address is the pool. That ETH reached the pool, so it is shared among the
+// eligible validators as a donation. It is processed as a withdrawal of the
+// execution payload of Slot, and emits no event nor tx
+type BuilderWithdrawalDonation struct {
+	Slot            uint64   `json:"slot"`
+	Block           uint64   `json:"block"`
+	WithdrawalIndex uint64   `json:"withdrawal_index"`
+	BuilderIndex    uint64   `json:"builder_index"`
+	AmountWei       *big.Int `json:"amount_wei"`
+}
+
+// Gloas only: the tips a payload sent to the pool as its fee recipient in a slot
+// whose bid paid another address, so they are no reward of the proposal, see
+// bidPaysAnotherAddress. That ETH is in the pool, so it is shared among the
+// eligible validators as a donation. It comes with no event nor tx
+type TipDonation struct {
+	Slot          uint64   `json:"slot"`
+	Block         uint64   `json:"block"`
+	ProposerIndex uint64   `json:"proposer_index"`
+	AmountWei     *big.Int `json:"amount_wei"`
+}
+
 type FullBlock struct {
 
 	// consensus data: duty (mandatory, who should propose the block)
@@ -159,6 +201,10 @@ type FullBlock struct {
 	// consensus data: block (optional, only when not missed)
 	ConsensusBlock *spec.VersionedSignedBeaconBlock `json:"consensus_block"`
 
+	// execution payload, Gloas only: published separately from the beacon
+	// block, see gloas.go. Nil when the slot is empty
+	ExecutionPayload *gloas.ExecutionPayload `json:"execution_payload,omitempty"`
+
 	// execution data: txs (optional, only when interested in vanila reward)
 	ExecutionHeader   *types.Header    `json:"execution_header"`
 	ExecutionReceipts []*types.Receipt `json:"execution_receipts"`
@@ -169,6 +215,9 @@ type FullBlock struct {
 	// Set only when the block needed forced-payment verification, ie when a MEV
 	// payment was detected but its apparent recipient was not the pool
 	ForcedMevPayment *ForcedMevPayment `json:"forced_mev_payment,omitempty"`
+
+	// Gloas only: set when the bid promised a payment to the pool
+	BuilderPayment *BuilderPayment `json:"builder_payment,omitempty"`
 
 	// Populated with the validators if there are sub/unsub events
 	ValidatorsSubs   []*v1.Validator `json:"validators_subs"`
@@ -189,6 +238,12 @@ type SummarizedBlock struct {
 	Reward            *big.Int   `json:"reward_wei"`
 	RewardType        RewardType `json:"reward_type"`
 	WithdrawalAddress string     `json:"withdrawal_address"`
+
+	// Gloas only: the part of Reward the protocol paid from the builder's
+	// deposit, which reaches the pool as a withdrawal instead of through the
+	// execution payload. RewardType then describes the rest of Reward. Omitted
+	// when nil, so states saved before Gloas keep their hash
+	BuilderPaymentWei *big.Int `json:"builder_payment_wei,omitempty"`
 }
 
 // Represents all the information that is stored of a validator
@@ -235,6 +290,29 @@ type OracleState struct {
 
 	// Stores a subset of EtherReceived events, just donations
 	Donations []*contract.ContractEtherReceived `json:"donations"`
+
+	// Builder payments to the pool already credited, whose withdrawal has not
+	// reached the pool yet. They are part of what the pool has, see
+	// RunOnchainReconciliation. Omitted when empty, so states saved before
+	// Gloas keep their hash
+	InFlightBuilderPayments []*BuilderPayment `json:"in_flight_builder_payments,omitempty"`
+
+	// Builder payments to the pool the oracle judged unpaid, kept for a while
+	// to catch a withdrawal that proves the verdict wrong. See
+	// unpaidBuilderPaymentWindowSlots. Omitted when empty, so states saved
+	// before Gloas keep their hash
+	RecentUnpaidBuilderPayments []*BuilderPayment `json:"recent_unpaid_builder_payments,omitempty"`
+
+	// Builder withdrawals to the pool that paid no builder payment the oracle
+	// credited, shared as donations. Unlike Donations they come with no event
+	// nor tx, so they are kept apart, see RunOffchainReconciliation. Omitted
+	// when empty, so states saved before Gloas keep their hash
+	BuilderWithdrawalDonations []*BuilderWithdrawalDonation `json:"builder_withdrawal_donations,omitempty"`
+
+	// Tips shared as donations, see TipDonation. Kept apart from Donations for
+	// the same reason. Omitted when empty, so states saved before Gloas keep
+	// their hash
+	TipDonations []*TipDonation `json:"tip_donations,omitempty"`
 
 	// Summarized versions of the blocks
 	ProposedBlocks []SummarizedBlock `json:"proposed_blocks"`
