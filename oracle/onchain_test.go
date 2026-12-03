@@ -7,13 +7,18 @@ import (
 	"fmt"
 	"io/ioutil"
 	"math/big"
+	normalHttp "net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"time"
 
 	eth2 "github.com/attestantio/go-eth2-client/api"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
+	"github.com/avast/retry-go/v4"
 	"github.com/dappnode/mev-sp-oracle/config"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
 )
@@ -543,4 +548,106 @@ func isInSlice(element uint64, slice []uint64) bool {
 		}
 	}
 	return false
+}
+
+func Test_IsNotFoundError(t *testing.T) {
+	tests := []struct {
+		name     string
+		err      error
+		notFound bool
+	}{
+		{
+			name:     "block not found",
+			err:      &eth2.Error{Method: "GET", StatusCode: 404, Endpoint: "/eth/v2/beacon/blocks/7408169", Data: []byte(`{"code":404,"message":"NOT_FOUND: beacon block at slot 7408169"}`)},
+			notFound: true,
+		},
+		{
+			name:     "block not found, wrapped",
+			err:      fmt.Errorf("fetch block: %w", &eth2.Error{Method: "GET", StatusCode: 404}),
+			notFound: true,
+		},
+		{
+			// The slot number contains "404", which the status check must not be fooled by
+			name:     "server error at a slot whose number contains 404",
+			err:      &eth2.Error{Method: "GET", StatusCode: 500, Endpoint: "/eth/v2/beacon/blocks/4540412", Data: []byte(`{"code":500,"message":"Internal error at slot 4540412"}`)},
+			notFound: false,
+		},
+		{
+			name:     "unrelated error whose text contains 404",
+			err:      errors.New("dial tcp 10.0.0.1:4040: connection refused, request id 404"),
+			notFound: false,
+		},
+		{
+			name:     "timeout",
+			err:      context.DeadlineExceeded,
+			notFound: false,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			require.Equal(t, test.notFound, isNotFoundError(test.err))
+		})
+	}
+}
+
+func Test_ConsensusApiUrl(t *testing.T) {
+	tests := []struct {
+		endpoint string
+		url      string
+	}{
+		{"http://127.0.0.1:3500", "http://127.0.0.1:3500/eth/v1/beacon/states/10/pending_consolidations"},
+		{"http://127.0.0.1:3500/", "http://127.0.0.1:3500/eth/v1/beacon/states/10/pending_consolidations"},
+		{"127.0.0.1:3500", "http://127.0.0.1:3500/eth/v1/beacon/states/10/pending_consolidations"},
+		{"https://user:pass@node.example/beacon/?apikey=secret",
+			"https://user:pass@node.example/beacon/eth/v1/beacon/states/10/pending_consolidations?apikey=secret"},
+	}
+	for _, test := range tests {
+		url, err := consensusApiUrl(test.endpoint, "/eth/v1/beacon/states/10/pending_consolidations")
+		require.NoError(t, err)
+		require.Equal(t, test.url, url)
+	}
+}
+
+// The request goes to the configured endpoint, path and query included, not
+// to the masked address go-eth2-client keeps for logging
+func Test_GetPendingConsolidations_UsesConfiguredEndpoint(t *testing.T) {
+	server := httptest.NewServer(normalHttp.HandlerFunc(func(w normalHttp.ResponseWriter, r *normalHttp.Request) {
+		if r.URL.Path != "/beacon/eth/v1/beacon/states/10/pending_consolidations" || r.URL.Query().Get("apikey") != "secret" {
+			normalHttp.Error(w, "wrong url "+r.URL.String(), normalHttp.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"version":"electra","execution_optimistic":false,"finalized":true,"data":[]}`))
+	}))
+	defer server.Close()
+
+	onchain := &Onchain{consensusEndpoint: server.URL + "/beacon?apikey=secret"}
+	consolidations, err := onchain.GetPendingConsolidations("10", retry.Attempts(1))
+	require.NoError(t, err)
+	require.True(t, consolidations.Finalized)
+}
+
+// A node that stops answering fails the request instead of hanging the oracle,
+// and the error does not print the endpoint's credentials
+func Test_GetPendingConsolidations_TimesOut(t *testing.T) {
+	stall := make(chan struct{})
+	server := httptest.NewServer(normalHttp.HandlerFunc(func(w normalHttp.ResponseWriter, r *normalHttp.Request) {
+		<-stall
+	}))
+	defer server.Close()
+	defer close(stall)
+
+	previous := consensusHttpClient
+	consensusHttpClient = &normalHttp.Client{Timeout: 100 * time.Millisecond}
+	defer func() { consensusHttpClient = previous }()
+
+	onchain := &Onchain{consensusEndpoint: server.URL + "?apikey=secret"}
+	_, err := onchain.GetPendingConsolidations("10", retry.Attempts(1))
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "secret")
+}
+
+// Used to wrap a nil error, which returned no error at all
+func Test_ChainMismatchError(t *testing.T) {
+	err := chainMismatchError(HoodiChainId, new(big.Int).SetUint64(MainnetChainId))
+	require.ErrorContains(t, err, "not connected to the same chain 560048 vs 1")
 }

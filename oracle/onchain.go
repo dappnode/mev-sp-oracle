@@ -9,6 +9,7 @@ import (
 	"io"
 	"math/big"
 	normalHttp "net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -63,6 +64,12 @@ type EpochDuties struct {
 // Note that the cache is meant to store only one epoch's duties
 var ProposalDutyCache EpochDuties
 
+// How long a request to the consensus client may take
+const consensusRequestTimeout = 120 * time.Second
+
+// For the beacon API endpoints go-eth2-client has no call for
+var consensusHttpClient = &normalHttp.Client{Timeout: consensusRequestTimeout}
+
 type Onchain struct {
 	ConsensusClient *http.Service
 	ExecutionClient *ethclient.Client
@@ -73,6 +80,10 @@ type Onchain struct {
 	PoolAddress     string
 	ChainId         uint64
 	validators      map[phase0.ValidatorIndex]*v1.Validator
+
+	// As configured. ConsensusClient.Address() masks its path, query and
+	// password for logging, so it can't be used to call the node
+	consensusEndpoint string
 }
 
 func NewOnchain(cliCfg *config.CliConfig, updaterKey *ecdsa.PrivateKey) (*Onchain, error) {
@@ -92,7 +103,7 @@ func NewOnchain(cliCfg *config.CliConfig, updaterKey *ecdsa.PrivateKey) (*Onchai
 
 	// Dial the consensus client
 	client, err := http.New(context.Background(),
-		http.WithTimeout(120*time.Second),
+		http.WithTimeout(consensusRequestTimeout),
 		http.WithAddress(cliCfg.ConsensusEndpoint),
 		http.WithLogLevel(zerolog.WarnLevel),
 	)
@@ -110,8 +121,8 @@ func NewOnchain(cliCfg *config.CliConfig, updaterKey *ecdsa.PrivateKey) (*Onchai
 		" DepositContract: ", "0x"+hex.EncodeToString(depositContract.Data.Address[:]))
 
 	if depositContract.Data.ChainID != uint64(chainId.Int64()) {
-		return nil, errors.Wrap(err, fmt.Sprintf("Consensus and execution clients are not connected to the same chain %d vs %d",
-			depositContract.Data.ChainID, chainId))
+		// err is nil here, and wrapping a nil error returns nil
+		return nil, chainMismatchError(depositContract.Data.ChainID, chainId)
 	}
 
 	// Print sync status of consensus and execution client
@@ -163,7 +174,35 @@ func NewOnchain(cliCfg *config.CliConfig, updaterKey *ecdsa.PrivateKey) (*Onchai
 		ChainId:         uint64(chainId.Int64()),
 		updaterKey:      updaterKey,
 		UpdaterAddress:  updaterAddress,
+
+		consensusEndpoint: cliCfg.ConsensusEndpoint,
 	}, nil
+}
+
+// Returns the URL of the given beacon API path on the configured consensus
+// endpoint, keeping its own path, query and credentials, as go-eth2-client does
+func consensusApiUrl(consensusEndpoint string, path string) (string, error) {
+	if !strings.HasPrefix(consensusEndpoint, "http") {
+		consensusEndpoint = "http://" + consensusEndpoint
+	}
+	base, err := url.Parse(consensusEndpoint)
+	if err != nil {
+		// The parse error would print the endpoint, credentials included
+		return "", errors.New("invalid consensus endpoint")
+	}
+	base.Path = strings.TrimSuffix(base.Path, "/") + path
+	return base.String(), nil
+}
+
+// Sends a request built from consensusApiUrl. A failure is returned without
+// the URL, which may hold credentials in its query
+func doConsensusRequest(req *normalHttp.Request) (*normalHttp.Response, error) {
+	resp, err := consensusHttpClient.Do(req)
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return nil, fmt.Errorf("%s %s: %w", urlErr.Op, req.URL.Path, urlErr.Err)
+	}
+	return resp, err
 }
 
 func (o *Onchain) AreNodesInSync(opts ...retry.Option) (bool, error) {
@@ -227,7 +266,7 @@ func (o *Onchain) GetConsensusBlockAtSlot(slot uint64, opts ...retry.Option) (*s
 			// Its not possible to detect if the block was missed or if the block doesn't exist in the chain
 			// GET failed with status 404: {"code":404,"message":"NOT_FOUND: beacon block at slot 7408169","stacktraces":[]}
 			// To keep compatibility after go-eth2-client changes, we consider that a missed block is nil
-			if strings.Contains(err.Error(), "404") {
+			if isNotFoundError(err) {
 				signedBeaconBlock = &api.Response[*spec.VersionedSignedBeaconBlock]{
 					Data: nil,
 				}
@@ -243,6 +282,22 @@ func (o *Onchain) GetConsensusBlockAtSlot(slot uint64, opts ...retry.Option) (*s
 		return nil, errors.New("Could not fetch block at slot " + slotStr + ": " + err.Error())
 	}
 	return signedBeaconBlock.Data, err
+}
+
+// The error for consensus and execution clients that are on different chains
+func chainMismatchError(consensusChainId uint64, executionChainId *big.Int) error {
+	return errors.New(fmt.Sprintf("Consensus and execution clients are not connected to the same chain %d vs %d",
+		consensusChainId, executionChainId))
+}
+
+// Whether the beacon node answered with HTTP status 404, which for a block
+// means there is none at that slot. The status is read from the error itself,
+// not from its text: a slot number like 4540412 or an unrelated error body can
+// contain "404", and taking those for a missed slot would count a missed
+// proposal that never happened
+func isNotFoundError(err error) bool {
+	var apiErr *api.Error
+	return errors.As(err, &apiErr) && apiErr.StatusCode == normalHttp.StatusNotFound
 }
 
 // Gets active validators by asking the chain. It does not get current Onchain object validators
@@ -2066,16 +2121,19 @@ func (o *Onchain) GetPendingConsolidations(stateID string, opts ...retry.Option)
 		err            error
 	)
 
-	err = retry.Do(func() error {
-		url := fmt.Sprintf("%s/eth/v1/beacon/states/%s/pending_consolidations", o.ConsensusClient.Address(), stateID)
+	endpoint, err := consensusApiUrl(o.consensusEndpoint, fmt.Sprintf("/eth/v1/beacon/states/%s/pending_consolidations", stateID))
+	if err != nil {
+		return nil, err
+	}
 
-		req, reqErr := normalHttp.NewRequest(normalHttp.MethodGet, url, nil)
+	err = retry.Do(func() error {
+		req, reqErr := normalHttp.NewRequest(normalHttp.MethodGet, endpoint, nil)
 		if reqErr != nil {
 			return fmt.Errorf("creating request failed: %w", reqErr)
 		}
 		req.Header.Set("Accept", "application/json")
 
-		resp, httpErr := normalHttp.DefaultClient.Do(req)
+		resp, httpErr := doConsensusRequest(req)
 		if httpErr != nil {
 			log.Warn("Failed attempt to call pending consolidations endpoint: ", httpErr.Error(), " Retrying...")
 			return fmt.Errorf("HTTP request failed: %w", httpErr)

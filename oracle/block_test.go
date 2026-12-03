@@ -9,17 +9,20 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/OffchainLabs/go-bitfield"
 	v1 "github.com/attestantio/go-eth2-client/api/v1"
 	"github.com/attestantio/go-eth2-client/spec"
 	"github.com/attestantio/go-eth2-client/spec/altair"
 	"github.com/attestantio/go-eth2-client/spec/bellatrix"
 	"github.com/attestantio/go-eth2-client/spec/capella"
+	"github.com/attestantio/go-eth2-client/spec/gloas"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/dappnode/mev-sp-oracle/contract"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/pkg/errors"
-	"github.com/prysmaticlabs/go-bitfield"
+	log "github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/require"
 )
 
@@ -546,4 +549,27 @@ func LoadValidators() (map[phase0.ValidatorIndex]*v1.Validator, error) {
 	}
 
 	return validators, nil
+}
+
+// A beacon block of a fork this release has no rules for must stop the oracle
+// naming the fork, instead of reporting an empty block
+func Test_SetConsensusBlock_UnsupportedFork(t *testing.T) {
+	logger := log.StandardLogger()
+	previousExit := logger.ExitFunc
+	logger.ExitFunc = func(int) { panic("log.Fatal") }
+	defer func() { logger.ExitFunc = previousExit }()
+	hook := logtest.NewLocal(logger)
+	defer logger.ReplaceHooks(make(log.LevelHooks))
+
+	fullBlock := NewFullBlock(&v1.ProposerDuty{Slot: 100, ValidatorIndex: 7},
+		&v1.Validator{Index: 7, Validator: &phase0.Validator{}}, HoodiChainId)
+	gloasBlock := &spec.VersionedSignedBeaconBlock{
+		Version: spec.DataVersionGloas,
+		Gloas:   &gloas.SignedBeaconBlock{Message: &gloas.BeaconBlock{Slot: 100, ProposerIndex: 7}},
+	}
+
+	require.PanicsWithValue(t, "log.Fatal", func() { fullBlock.SetConsensusBlock(gloasBlock) })
+	require.Nil(t, fullBlock.ConsensusBlock)
+	require.Contains(t, hook.LastEntry().Message, "Beacon block at slot 100 is of version gloas")
+	require.Contains(t, hook.LastEntry().Message, "does not support")
 }
