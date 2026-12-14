@@ -9,6 +9,7 @@ import (
 	v1 "github.com/attestantio/go-eth2-client/api/v1"
 	"github.com/attestantio/go-eth2-client/spec"
 	"github.com/attestantio/go-eth2-client/spec/bellatrix"
+	"github.com/attestantio/go-eth2-client/spec/capella"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/dappnode/mev-sp-oracle/contract"
 	"github.com/dappnode/mev-sp-oracle/utils"
@@ -56,6 +57,11 @@ var ExceptionSlotMainnet5 = uint64(14969540)
 // Apply the detection only from the slot where it was first deployed. Before it,
 // forced payments stay handled by the exception table above, exactly as the
 // oracle handled them when those roots were produced.
+//
+// Chains not listed here nor below, like Hoodi, run the latest detector from
+// genesis. Listing Hoodi at its Gloas fork slot would turn the detection off
+// for its history before the fork. As is, the Gloas path of the detector,
+// which leaves builder withdrawals out, runs on Hoodi from the fork on.
 var ForcedPaymentActivationSlot = map[uint64]uint64{
 	MainnetChainId: 14950448,
 }
@@ -190,11 +196,15 @@ func (b *FullBlock) SetConsensusBlock(consensusBlock *spec.VersionedSignedBeacon
 		proposerIndex = uint64(consensusBlock.Electra.Message.ProposerIndex)
 	} else if consensusBlock.Fulu != nil {
 		proposerIndex = uint64(consensusBlock.Fulu.Message.ProposerIndex)
+	} else if consensusBlock.Gloas != nil {
+		proposerIndex = uint64(consensusBlock.Gloas.Message.ProposerIndex)
 	} else {
 		// go-eth2-client can decode blocks of forks this release has no rules for
 		log.Fatal("Beacon block at slot ", uint64(cBlockSlot), " is of version ", consensusBlock.Version.String(),
 			", which this release of the oracle does not support. Cant get proposer index")
 	}
+
+	b.checkGloasForkSlot(consensusBlock.Version, uint64(cBlockSlot))
 
 	// Sanity check
 	if uint64(b.ConsensusDuty.ValidatorIndex) != proposerIndex {
@@ -735,8 +745,9 @@ func (b *FullBlock) GetProposerTip() (*big.Int, error) {
 // This fuction detects both by checking the tx and the EtherReceived event
 func (b *FullBlock) GetDonations(poolAddress string) []*contract.ContractEtherReceived {
 
-	// If the block was missed, there cant be any donations
-	if b.ConsensusBlock == nil {
+	// If the block was missed or its execution payload withheld, there is no
+	// execution block and therefore no donations
+	if !b.HasExecutionPayload() {
 		return []*contract.ContractEtherReceived{}
 	}
 
@@ -773,8 +784,10 @@ func (b *FullBlock) GetDonations(poolAddress string) []*contract.ContractEtherRe
 	// We need to filter out mev rewards
 	mevReward, isMev, mevRec := b.MevRewardInWei()
 
-	// If no mev reward or mev reward but not to the pool
-	if !isMev || !utils.Equals(mevRec, poolAddress) {
+	// If no mev reward or mev reward but not to the pool. From Gloas, a payment
+	// to the pool in the payload of a bid paying someone else is no reward of
+	// the proposal either, see bidPaysAnotherAddress
+	if !isMev || !utils.Equals(mevRec, poolAddress) || b.bidPaysAnotherAddress(poolAddress) {
 		// In this case we dont expect any etherReceived event due to MEV
 		// All events are donations
 		return b.Events.EtherReceived
@@ -840,12 +853,27 @@ func (b *FullBlock) SummarizedBlock(oracle *Oracle, poolAddress string) Summariz
 		isFromSubscriber := oracle.isSubscribed(b.GetProposerIndexUint64())
 
 		// Fetch block information
-		reward, correctFeeRec, rewardType := b.GetSentRewardAndType(poolAddress, isFromSubscriber)
+		var reward *big.Int
+		var correctFeeRec bool
+		var rewardType RewardType
+		if b.IsGloas() {
+			proposal := b.gloasProposal(poolAddress, isFromSubscriber)
+			if proposal.missed {
+				poolBlock.BlockType = MissedProposal
+				return poolBlock
+			}
+			reward, correctFeeRec, rewardType = proposal.reward, proposal.correctFeeRecipient, proposal.rewardType
+			poolBlock.BuilderPaymentWei = proposal.builderPaymentWei
+		} else {
+			reward, correctFeeRec, rewardType = b.GetSentRewardAndType(poolAddress, isFromSubscriber)
+		}
 
 		// Populate common parameters
 		poolBlock.Reward = reward
 		poolBlock.RewardType = rewardType
-		poolBlock.Block = b.GetBlockNumber()
+		if b.HasExecutionPayload() {
+			poolBlock.Block = b.GetBlockNumber()
+		}
 
 		if correctFeeRec {
 			// If the fee recipient was correct
@@ -884,6 +912,8 @@ func (b *FullBlock) GetFeeRecipient() string {
 		feeRecipient = b.ConsensusBlock.Electra.Message.Body.ExecutionPayload.FeeRecipient.String()
 	} else if b.ConsensusBlock.Fulu != nil {
 		feeRecipient = b.ConsensusBlock.Fulu.Message.Body.ExecutionPayload.FeeRecipient.String()
+	} else if b.ConsensusBlock.Gloas != nil {
+		feeRecipient = b.gloasExecutionPayload().FeeRecipient.String()
 	} else {
 		log.Fatal("Block was empty, cant get fee recipient")
 	}
@@ -906,6 +936,8 @@ func (b *FullBlock) GetBlockTransactions() []bellatrix.Transaction {
 		transactions = b.ConsensusBlock.Electra.Message.Body.ExecutionPayload.Transactions
 	} else if b.ConsensusBlock.Fulu != nil {
 		transactions = b.ConsensusBlock.Fulu.Message.Body.ExecutionPayload.Transactions
+	} else if b.ConsensusBlock.Gloas != nil {
+		transactions = b.gloasExecutionPayload().Transactions
 	} else {
 		log.Fatal("Block was empty, cant get transactions")
 	}
@@ -928,6 +960,8 @@ func (b *FullBlock) GetBlockNumber() uint64 {
 		blockNumber = b.ConsensusBlock.Electra.Message.Body.ExecutionPayload.BlockNumber
 	} else if b.ConsensusBlock.Fulu != nil {
 		blockNumber = b.ConsensusBlock.Fulu.Message.Body.ExecutionPayload.BlockNumber
+	} else if b.ConsensusBlock.Gloas != nil {
+		blockNumber = b.gloasExecutionPayload().BlockNumber
 	} else {
 		log.Fatal("Block was empty, cant get block number")
 	}
@@ -955,6 +989,8 @@ func (b *FullBlock) GetSlot() phase0.Slot {
 		slot = b.ConsensusBlock.Electra.Message.Slot
 	} else if b.ConsensusBlock.Fulu != nil {
 		slot = b.ConsensusBlock.Fulu.Message.Slot
+	} else if b.ConsensusBlock.Gloas != nil {
+		slot = b.ConsensusBlock.Gloas.Message.Slot
 	} else {
 		log.Fatal("Block was empty, cant get slot")
 	}
@@ -981,6 +1017,8 @@ func (b *FullBlock) GetProposerIndex() phase0.ValidatorIndex {
 		proposerIndex = b.ConsensusBlock.Electra.Message.ProposerIndex
 	} else if b.ConsensusBlock.Fulu != nil {
 		proposerIndex = b.ConsensusBlock.Fulu.Message.ProposerIndex
+	} else if b.ConsensusBlock.Gloas != nil {
+		proposerIndex = b.ConsensusBlock.Gloas.Message.ProposerIndex
 	} else {
 		log.Fatal("Block was empty, cant get proposer index")
 	}
@@ -1007,6 +1045,8 @@ func (b *FullBlock) GetGasUsed() uint64 {
 		gasUsed = b.ConsensusBlock.Electra.Message.Body.ExecutionPayload.GasUsed
 	} else if b.ConsensusBlock.Fulu != nil {
 		gasUsed = b.ConsensusBlock.Fulu.Message.Body.ExecutionPayload.GasUsed
+	} else if b.ConsensusBlock.Gloas != nil {
+		gasUsed = b.gloasExecutionPayload().GasUsed
 	} else {
 		log.Fatal("Block was empty, cant get gas used")
 	}
@@ -1046,6 +1086,12 @@ func (b *FullBlock) GetBaseFeePerGas() [32]byte {
 			baseFeePerGas[i] = baseFeePerGasBigEndian[32-1-i]
 		}
 
+	} else if b.ConsensusBlock.Gloas != nil {
+		baseFeePerGasBigEndian := b.gloasExecutionPayload().BaseFeePerGas.Bytes32()
+		for i := 0; i < 32; i++ {
+			baseFeePerGas[i] = baseFeePerGasBigEndian[32-1-i]
+		}
+
 	} else {
 		log.Fatal("Block was empty, cant get base fee per gas")
 	}
@@ -1061,4 +1107,20 @@ func (b *FullBlock) GetBaseFeePerGasBigInt() *big.Int {
 		bigEndian[i] = littleEndian[32-1-i]
 	}
 	return new(big.Int).SetBytes(bigEndian[:])
+}
+
+// Returns the withdrawals credited by the execution payload, from Capella on
+func (b *FullBlock) GetWithdrawals() ([]*capella.Withdrawal, error) {
+	if b.IsGloas() {
+		return b.gloasExecutionPayload().Withdrawals, nil
+	}
+	return b.ConsensusBlock.Withdrawals()
+}
+
+// Returns the hash of the execution block
+func (b *FullBlock) GetExecutionBlockHash() (phase0.Hash32, error) {
+	if b.IsGloas() {
+		return b.gloasExecutionPayload().BlockHash, nil
+	}
+	return b.ConsensusBlock.ExecutionBlockHash()
 }

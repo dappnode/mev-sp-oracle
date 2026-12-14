@@ -519,3 +519,28 @@ func Test_ForcedMevPayment_GetTxSender(t *testing.T) {
 	require.Equal(t, strings.ToLower(fullBlock.GetFeeRecipient()), fullBlock.GetTxSender(0))
 	require.Equal(t, "", fullBlock.GetTxSender(1))
 }
+
+// Hoodi has no activation slot, so both detectors run there from genesis,
+// before and after the Gloas fork. Its Gloas path is then exercised on the
+// testnet before mainnet forks
+func Test_ForcedMevPayment_ActiveOnHoodiAcrossGloas(t *testing.T) {
+	_, found := ForcedPaymentActivationSlot[HoodiChainId]
+	require.False(t, found)
+	_, found = AnyPositionForcedPaymentActivationSlot[HoodiChainId]
+	require.False(t, found)
+
+	forkSlot := GloasForkSlot[HoodiChainId]
+	for _, slot := range []uint64{1, forkSlot - 1} {
+		fullBlock := buildMevBlock(t, slot, 100, phase0.ValidatorIndex(1), titanForwarder, big.NewInt(1))
+		fullBlock.ChainId = HoodiChainId
+		require.True(t, fullBlock.IsForcedPaymentDetectionActive(), "slot %d", slot)
+		require.True(t, fullBlock.IsAnyPositionForcedPaymentDetectionActive(), "slot %d", slot)
+	}
+	for _, slot := range []uint64{forkSlot, forkSlot + 100_000} {
+		fullBlock := gloasScenario{slot: slot, builder: 43, bidFeeRecipient: testBuilderAddress, included: true,
+			payloadFeeRecipient: testBuilderAddress}.block(t)
+		require.True(t, fullBlock.IsGloas())
+		require.True(t, fullBlock.IsForcedPaymentDetectionActive(), "slot %d", slot)
+		require.True(t, fullBlock.IsAnyPositionForcedPaymentDetectionActive(), "slot %d", slot)
+	}
+}

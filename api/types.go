@@ -129,6 +129,10 @@ type httpOkBlock struct {
 	Reward            string `json:"reward_wei"`
 	RewardType        string `json:"reward_type"`
 	WithdrawalAddress string `json:"withdrawal_address"`
+
+	// Gloas only: the part of reward_wei the protocol paid from the builder's
+	// deposit, see SummarizedBlock. Omitted otherwise
+	BuilderPaymentWei string `json:"builder_payment_wei,omitempty"`
 }
 
 type httpOkValidatorInfo struct {

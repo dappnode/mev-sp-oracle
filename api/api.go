@@ -350,6 +350,25 @@ func (m *ApiService) handleMemoryStatistics(w http.ResponseWriter, req *http.Req
 		}
 	}
 
+	// From Gloas, builder withdrawals to the pool that paid no credited payment
+	// are shared as donations too, and so are the tips a payload sent to the
+	// pool when its bid paid another address. They have no tx, so
+	// /memory/donations does not list them
+	addEventlessDonation := func(slot uint64, amountWei *big.Int) {
+		totalDonationsWei.Add(totalDonationsWei, amountWei)
+		totalRewardsSentWei.Add(totalRewardsSentWei, amountWei)
+
+		if slot > limitSlot {
+			totalRewardsSent30DaysWei.Add(totalRewardsSent30DaysWei, amountWei)
+		}
+	}
+	for _, donation := range m.oracle.State().BuilderWithdrawalDonations {
+		addEventlessDonation(donation.Slot, donation.AmountWei)
+	}
+	for _, donation := range m.oracle.State().TipDonations {
+		addEventlessDonation(donation.Slot, donation.AmountWei)
+	}
+
 	rewardsPerValidatorPer30Days := big.NewInt(0)
 	totalValidatorsEarning := totalActive + totalYellowCard
 	if totalSubscribed != 0 {
@@ -462,10 +481,9 @@ func (m *ApiService) handleStatus(w http.ResponseWriter, req *http.Request) {
 
 	finalizedSlot := uint64(finality.Header.Message.Slot)
 
-	oracleSync := false
-	if m.oracle.State().LatestProcessedSlot-finalizedSlot == 0 {
-		oracleSync = true
-	}
+	// From Gloas on the oracle trails finality by design, see LatestSettledSlot
+	latestSettledSlot := oracle.LatestSettledSlot(m.Onchain.ChainId, finalizedSlot)
+	oracleSync, oracleDistance := syncDistance(latestSettledSlot, m.oracle.State().LatestProcessedSlot)
 
 	_, onchainSlot, err := m.Onchain.GetOnchainSlotAndRoot(apiRetryOpts...)
 	if err != nil {
@@ -476,8 +494,8 @@ func (m *ApiService) handleStatus(w http.ResponseWriter, req *http.Request) {
 	// If the oracle is not in sync, we cant really calculate the slots till the next checkpoint
 	// because we are behind. So we just set it to 0
 	nextCheckpointInSlots := uint64(0)
-	if finalizedSlot < (onchainSlot + m.cfg.CheckPointSizeInSlots) {
-		nextCheckpointInSlots = onchainSlot + m.cfg.CheckPointSizeInSlots - finalizedSlot
+	if latestSettledSlot < (onchainSlot + m.cfg.CheckPointSizeInSlots) {
+		nextCheckpointInSlots = onchainSlot + m.cfg.CheckPointSizeInSlots - latestSettledSlot
 	}
 
 	status := httpOkStatus{
@@ -488,7 +506,7 @@ func (m *ApiService) handleStatus(w http.ResponseWriter, req *http.Request) {
 		LatestProcessedBlock:        m.oracle.State().LatestProcessedBlock,
 		LatestFinalizedEpoch:        finalizedSlot / 32,
 		LatestFinalizedSlot:         finalizedSlot,
-		OracleHeadDistance:          finalizedSlot - m.oracle.State().LatestProcessedSlot,
+		OracleHeadDistance:          oracleDistance,
 		NextCheckpointSlot:          onchainSlot + m.cfg.CheckPointSizeInSlots,
 		NextCheckpointTime:          "", // TODO:
 		NextCheckpointRemaining:     utils.SlotsToTime(nextCheckpointInSlots, constants.SecondsInSlot),
@@ -821,6 +839,7 @@ func (m *ApiService) handleMemoryAllBlocks(w http.ResponseWriter, req *http.Requ
 			Reward:            block.Reward.String(),
 			RewardType:        block.RewardType.String(),
 			WithdrawalAddress: block.WithdrawalAddress,
+			BuilderPaymentWei: optionalWei(block.BuilderPaymentWei),
 		})
 	}
 
@@ -834,6 +853,7 @@ func (m *ApiService) handleMemoryAllBlocks(w http.ResponseWriter, req *http.Requ
 			Reward:            block.Reward.String(),
 			RewardType:        block.RewardType.String(),
 			WithdrawalAddress: block.WithdrawalAddress,
+			BuilderPaymentWei: optionalWei(block.BuilderPaymentWei),
 		})
 	}
 
@@ -847,6 +867,7 @@ func (m *ApiService) handleMemoryAllBlocks(w http.ResponseWriter, req *http.Requ
 			Reward:            block.Reward.String(),
 			RewardType:        block.RewardType.String(),
 			WithdrawalAddress: block.WithdrawalAddress,
+			BuilderPaymentWei: optionalWei(block.BuilderPaymentWei),
 		})
 	}
 
@@ -865,6 +886,7 @@ func (m *ApiService) handleMemoryProposedBlocks(w http.ResponseWriter, req *http
 			Reward:            block.Reward.String(),
 			RewardType:        block.RewardType.String(),
 			WithdrawalAddress: block.WithdrawalAddress,
+			BuilderPaymentWei: optionalWei(block.BuilderPaymentWei),
 		})
 	}
 	m.respondOK(w, proposedBlocks)
@@ -882,6 +904,7 @@ func (m *ApiService) handleMemoryMissedBlocks(w http.ResponseWriter, req *http.R
 			Reward:            block.Reward.String(),
 			RewardType:        block.RewardType.String(),
 			WithdrawalAddress: block.WithdrawalAddress,
+			BuilderPaymentWei: optionalWei(block.BuilderPaymentWei),
 		})
 	}
 	m.respondOK(w, missedBlocks)
@@ -899,6 +922,7 @@ func (m *ApiService) handleMemoryWrongFeeBlocks(w http.ResponseWriter, req *http
 			Reward:            block.Reward.String(),
 			RewardType:        block.RewardType.String(),
 			WithdrawalAddress: block.WithdrawalAddress,
+			BuilderPaymentWei: optionalWei(block.BuilderPaymentWei),
 		})
 	}
 	m.respondOK(w, wrongFeeBlocks)
@@ -1259,23 +1283,28 @@ func (m *ApiService) OracleReady(maxSlotsBehind uint64) bool {
 	}
 
 	finalizedSlot := uint64(finality.Header.Message.Slot)
-	if err != nil {
-		return false
-	}
+	latestSettledSlot := oracle.LatestSettledSlot(m.Onchain.ChainId, finalizedSlot)
 
-	slotsFromFinalized := finalizedSlot - m.oracle.State().LatestProcessedSlot
+	_, slotsBehind := syncDistance(latestSettledSlot, m.oracle.State().LatestProcessedSlot)
+	return slotsBehind <= maxSlotsBehind
+}
 
-	// Use this if we want full in sync to latest finalized
-	/*oracleInSync := false
-	if slotsFromFinalized == 0 {
-		oracleInSync = true
+// Returns whether the oracle processed every slot it can, and how many slots
+// it still has to. It can process up to the latest settled slot, which before
+// Gloas is the latest finalized one
+func syncDistance(latestSettledSlot uint64, latestProcessedSlot uint64) (bool, uint64) {
+	if latestProcessedSlot >= latestSettledSlot {
+		return true, 0
 	}
-	_ = oracleInSync*/
+	return false, latestSettledSlot - latestProcessedSlot
+}
 
-	if slotsFromFinalized > maxSlotsBehind {
-		return false
+// Returns the amount as a string, empty when nil so omitempty leaves it out
+func optionalWei(amount *big.Int) string {
+	if amount == nil {
+		return ""
 	}
-	return true
+	return amount.String()
 }
 
 func GetSubInBlock(subs []Subscription, block uint64) []Subscription {
