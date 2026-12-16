@@ -239,8 +239,6 @@ func (or *Oracle) AdvanceStateToNextSlot(fullBlock *FullBlock) (uint64, error) {
 	if summarizedBlock.BuilderPaymentWei != nil {
 		or.trackBuilderPayment(fullBlock.BuilderPayment)
 	}
-	or.warnAboutLateBuilderPayments(summarizedBlock.Slot)
-	or.updateLateBuilderPaymentsMetrics(summarizedBlock.Slot)
 
 	// Not credited. Remembered for a while in case its withdrawal still arrives
 	if fullBlock.BuilderPayment != nil && !fullBlock.BuilderPayment.Paid {
