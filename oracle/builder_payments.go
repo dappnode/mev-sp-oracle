@@ -247,6 +247,35 @@ func (or *Oracle) warnAboutLateBuilderPayments(processedSlot uint64) {
 	}
 }
 
+// Warns about a proposal judged good whose bid named the pool and brought it
+// less than it promised, or nothing. The proposal stays good: a proposer is not
+// at fault for a builder that pays less than it said. But a validator can run
+// its own builder, promise the pool whatever it likes in execution_payment and
+// keep the block, and a single block cannot tell the two apart. So each case is
+// logged and counted in a metric, for someone to look at who repeats it
+func (or *Oracle) warnAboutUnderpaidBid(fullBlock *FullBlock, block SummarizedBlock) {
+	if block.BlockType != OkPoolProposal && block.BlockType != OkPoolProposalBlsKeys {
+		return
+	}
+	promisedWei, underpaid := fullBlock.underpaidBid(or.cfg.PoolAddress, block.Reward)
+	if !underpaid {
+		return
+	}
+	bid := fullBlock.GetExecutionPayloadBid()
+	metrics.UnderpaidBids.Inc()
+	log.WithFields(log.Fields{
+		"Slot":                block.Slot,
+		"BlockNumber":         block.Block,
+		"ValIndex":            block.ValidatorIndex,
+		"BuilderIndex":        uint64(bid.BuilderIndex),
+		"BidValueWei":         utils.GweiToWei(uint64(bid.Value)),
+		"ExecutionPaymentWei": utils.GweiToWei(uint64(bid.ExecutionPayment)),
+		"PromisedWei":         promisedWei,
+		"ReceivedWei":         block.Reward,
+		"Type":                "UnderpaidBid",
+	}).Warn("[Reward] Bid naming the pool brought it less than it promised, the proposal stays good")
+}
+
 // Total amount of the builder payments credited but not in the pool yet
 func (or *Oracle) inFlightBuilderPaymentsWei() *big.Int {
 	total := big.NewInt(0)

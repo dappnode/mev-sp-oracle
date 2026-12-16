@@ -276,6 +276,7 @@ func mainLoop(oracleInstance *oracle.Oracle, onchain *oracle.Onchain, cfg *oracl
 
 			// Update metrics
 			metrics.DistanceFromFinalizedSlot.Set(float64(slotToLatestFinalized))
+			metrics.DistanceFromSettledSlot.Set(float64(latestSettledSlot - oracleInstance.State().LatestProcessedSlot))
 			metrics.LatestProcessedSlot.Set(float64(oracleInstance.State().LatestProcessedSlot))
 			metrics.LatestProcessedBlock.Set(float64(oracleInstance.State().LatestProcessedBlock))
 

@@ -223,6 +223,21 @@ func isWithheldBidPaid(bid *gloas.ExecutionPayloadBid, proposerIndex phase0.Vali
 	return payment.Weight >= builderPaymentQuorum(totalActiveBalance), nil
 }
 
+// Whether a withheld bid can be paid at all, going only by its pending payment.
+// It cannot when the payment was cancelled, as slashing the proposer does, nor
+// when it got no vote: the quorum is never zero, see builderPaymentQuorum. In
+// both cases the bid is not paid whatever the total active balance is, so the
+// caller can skip fetching it. See isWithheldBidPaid for pendingPayments
+func withheldBidCanBePaid(bid *gloas.ExecutionPayloadBid, proposerIndex phase0.ValidatorIndex,
+	pendingPayments []*gloas.BuilderPendingPayment) (bool, error) {
+
+	payment, err := pendingPaymentOfBid(bid, proposerIndex, pendingPayments, false)
+	if err != nil || payment == nil {
+		return false, err
+	}
+	return payment.Weight > 0, nil
+}
+
 // Whether the beacon block of this slot is a Gloas one, ie carries a bid
 // instead of the execution payload
 func (b *FullBlock) IsGloas() bool {
@@ -299,6 +314,24 @@ func (b *FullBlock) GetDonatedTips(poolAddress string) *big.Int {
 		log.Fatal("could not get proposer tip: ", err)
 	}
 	return tips
+}
+
+// For a proposal judged good that brought the pool receivedWei, returns what
+// its bid promised the pool and whether the pool got less than that, or nothing
+// at all. A bid promises its value, which the protocol pays, plus its
+// execution_payment, which the builder says its payload will pay and nothing
+// enforces. Not underpaid, with a zero promise, when the payload is self-built
+// or the bid names another address: those are judged by other rules
+func (b *FullBlock) underpaidBid(poolAddress string, receivedWei *big.Int) (*big.Int, bool) {
+	if !b.IsGloas() || b.IsSelfBuilt() {
+		return big.NewInt(0), false
+	}
+	bid := b.GetExecutionPayloadBid()
+	if !utils.Equals(bid.FeeRecipient.String(), poolAddress) {
+		return big.NewInt(0), false
+	}
+	promisedWei := new(big.Int).Add(utils.GweiToWei(uint64(bid.Value)), utils.GweiToWei(uint64(bid.ExecutionPayment)))
+	return promisedWei, receivedWei.Sign() == 0 || receivedWei.Cmp(promisedWei) < 0
 }
 
 // Records the payment the bid promised to the pool, and whether the protocol

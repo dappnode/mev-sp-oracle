@@ -179,10 +179,11 @@ type BuilderWithdrawalDonation struct {
 	AmountWei       *big.Int `json:"amount_wei"`
 }
 
-// Gloas only: the tips a payload sent to the pool as its fee recipient in a slot
-// whose bid paid another address, so they are no reward of the proposal, see
-// bidPaysAnotherAddress. That ETH is in the pool, so it is shared among the
-// eligible validators as a donation. It comes with no event nor tx
+// Gloas only: the tips a payload sent to the pool as its fee recipient that are
+// no reward of the proposal, because its bid paid another address or because
+// its reward is a MEV payment in the payload instead, see GetDonatedTips. That
+// ETH is in the pool, so it is shared among the eligible validators as a
+// donation. It comes with no event nor tx
 type TipDonation struct {
 	Slot          uint64   `json:"slot"`
 	Block         uint64   `json:"block"`
