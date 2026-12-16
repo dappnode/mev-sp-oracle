@@ -227,6 +227,9 @@ func (or *Oracle) AdvanceStateToNextSlot(fullBlock *FullBlock) (uint64, error) {
 		or.handleCorrectBlockProposal(summarizedBlock)
 	}
 
+	// A good proposal whose bid brought the pool less than promised is worth a look
+	or.warnAboutUnderpaidBid(fullBlock, summarizedBlock)
+
 	// If the validator was subscribed but the fee recipient was wrong we ban the validator
 	if summarizedBlock.BlockType == WrongFeeRecipient && or.isSubscribed(summarizedBlock.ValidatorIndex) {
 		or.handleBanValidator(summarizedBlock)
@@ -236,8 +239,6 @@ func (or *Oracle) AdvanceStateToNextSlot(fullBlock *FullBlock) (uint64, error) {
 	if summarizedBlock.BuilderPaymentWei != nil {
 		or.trackBuilderPayment(fullBlock.BuilderPayment)
 	}
-	or.warnAboutLateBuilderPayments(summarizedBlock.Slot)
-	or.updateLateBuilderPaymentsMetrics(summarizedBlock.Slot)
 
 	// Not credited. Remembered for a while in case its withdrawal still arrives
 	if fullBlock.BuilderPayment != nil && !fullBlock.BuilderPayment.Paid {
@@ -1136,7 +1137,7 @@ func (or *Oracle) handleTipDonation(block SummarizedBlock, tips *big.Int) {
 		"ValIndex":    block.ValidatorIndex,
 		"RewardWei":   tips,
 		"Type":        "TipDonation",
-	}).Info("[Reward] Bid paid another address, the tips its payload sent to the pool are shared as a donation")
+	}).Info("[Reward] Tips the payload sent to the pool are not the reward of this proposal, shared as a donation")
 }
 
 // Handles a correct block proposal into the pool

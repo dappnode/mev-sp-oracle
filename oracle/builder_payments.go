@@ -6,7 +6,6 @@ import (
 
 	"github.com/attestantio/go-eth2-client/spec/capella"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
-	"github.com/dappnode/mev-sp-oracle/constants"
 	"github.com/dappnode/mev-sp-oracle/metrics"
 	"github.com/dappnode/mev-sp-oracle/utils"
 	"github.com/pkg/errors"
@@ -70,14 +69,16 @@ func (or *Oracle) trackBuilderPayment(payment *BuilderPayment) {
 //
 // Except when one matches a payment the oracle judged unpaid shortly before:
 // that verdict was then wrong, and the proposal it was based on is already
-// processed, so the slot is rejected and the state left untouched.
+// processed, so the slot is rejected and the state left untouched. The same
+// happens when a payment is still in flight long after its slot, see
+// lateBuilderPaymentSlots.
 //
 // A payment is matched by builder and amount. When two in flight share both,
 // which one is matched first makes no difference to the books.
 func (or *Oracle) settleArrivedBuilderPayments(fullBlock *FullBlock) ([]*BuilderWithdrawalDonation, error) {
 	withdrawals := fullBlock.BuilderWithdrawalsTo(or.cfg.PoolAddress)
 	if len(withdrawals) == 0 {
-		return nil, nil
+		return nil, lateBuilderPaymentError(or.state.InFlightBuilderPayments, or.state.NextSlotToProcess)
 	}
 
 	remaining := append([]*BuilderPayment{}, or.state.InFlightBuilderPayments...)
@@ -116,6 +117,11 @@ func (or *Oracle) settleArrivedBuilderPayments(fullBlock *FullBlock) ([]*Builder
 			BuilderIndex:    builderIndex,
 			AmountWei:       amountWei,
 		})
+	}
+
+	// What is still in flight after this slot's arrivals must not be late
+	if err := lateBuilderPaymentError(remaining, or.state.NextSlotToProcess); err != nil {
+		return nil, err
 	}
 
 	or.state.InFlightBuilderPayments = remaining
@@ -200,51 +206,59 @@ func (or *Oracle) forgetOldUnpaidBuilderPayments(processedSlot uint64) {
 
 // A builder payment reaches the pool within about two epochs of its slot: in
 // the next full payload, or after the end of the next epoch if its payload was
-// withheld. One still in flight long after may never arrive, and meanwhile it
-// counts as an asset in the onchain reconciliation, so it is worth a look.
+// withheld. The protocol enforces it, so one still in flight four epochs after
+// its slot means the oracle credited a payment that is not coming: its verdict
+// on that bid was wrong. Meanwhile the onchain reconciliation counts it as an
+// asset, so a root could be published for ETH the pool does not hold.
 //
-// This only warns. Stopping would be wrong: slots are processed in order, so
-// the oracle could never reach the one where a slow payment finally lands.
+// So the oracle stops rather than carry on. The cost is known and accepted:
+// slots are processed in order, so if every execution payload is missing for
+// about two epochs while the chain keeps finalizing, a payment that is only
+// slow stops the oracle too, and it takes a release with a higher value here
+// to get past that slot.
 const lateBuilderPaymentSlots = 4 * 32
 
-// Returns the builder payments still in flight long after their slot
-func (or *Oracle) lateBuilderPayments(processedSlot uint64) []*BuilderPayment {
-	late := make([]*BuilderPayment, 0)
-	for _, payment := range or.state.InFlightBuilderPayments {
-		if processedSlot > payment.Slot+lateBuilderPaymentSlots {
-			late = append(late, payment)
+// Returns an error naming the first builder payment still in flight long after
+// its slot when the given slot is processed, nil if there is none
+func lateBuilderPaymentError(inFlight []*BuilderPayment, slot uint64) error {
+	for _, payment := range inFlight {
+		if slot > payment.Slot+lateBuilderPaymentSlots {
+			return errors.New(fmt.Sprintf("builder payment of %s wei from builder %d, credited at slot %d, "+
+				"has not reached the pool %d slots later. The protocol always pays a payment it owes, so the oracle "+
+				"should not have credited this one: find out why it judged it paid before processing on",
+				payment.AmountWei, payment.BuilderIndex, payment.Slot, slot-payment.Slot))
 		}
 	}
-	return late
+	return nil
 }
 
-// Publishes how many builder payments are late and their amount, every slot,
-// so an alert can fire on them. See lateBuilderPaymentSlots
-func (or *Oracle) updateLateBuilderPaymentsMetrics(processedSlot uint64) {
-	late := or.lateBuilderPayments(processedSlot)
-	lateWei := big.NewInt(0)
-	for _, payment := range late {
-		lateWei.Add(lateWei, payment.AmountWei)
-	}
-	metrics.LateBuilderPayments.Set(float64(len(late)))
-	lateWeiFloat, _ := new(big.Float).SetInt(lateWei).Float64()
-	metrics.LateBuilderPaymentsWei.Set(lateWeiFloat)
-}
-
-// Warns, once per epoch, about the builder payments still in flight long
-// after their slot
-func (or *Oracle) warnAboutLateBuilderPayments(processedSlot uint64) {
-	if processedSlot%constants.SlotsInEpoch != 0 {
+// Warns about a proposal judged good whose bid named the pool and brought it
+// less than it promised, or nothing. The proposal stays good: a proposer is not
+// at fault for a builder that pays less than it said. But a validator can run
+// its own builder, promise the pool whatever it likes in execution_payment and
+// keep the block, and a single block cannot tell the two apart. So each case is
+// logged and counted in a metric, for someone to look at who repeats it
+func (or *Oracle) warnAboutUnderpaidBid(fullBlock *FullBlock, block SummarizedBlock) {
+	if block.BlockType != OkPoolProposal && block.BlockType != OkPoolProposalBlsKeys {
 		return
 	}
-	for _, payment := range or.lateBuilderPayments(processedSlot) {
-		log.WithFields(log.Fields{
-			"Slot":          payment.Slot,
-			"BuilderIndex":  payment.BuilderIndex,
-			"AmountWei":     payment.AmountWei,
-			"SlotsInFlight": processedSlot - payment.Slot,
-		}).Warn("Builder payment credited long ago still has not reached the pool, check it was paid")
+	promisedWei, underpaid := fullBlock.underpaidBid(or.cfg.PoolAddress, block.Reward)
+	if !underpaid {
+		return
 	}
+	bid := fullBlock.GetExecutionPayloadBid()
+	metrics.UnderpaidBids.Inc()
+	log.WithFields(log.Fields{
+		"Slot":                block.Slot,
+		"BlockNumber":         block.Block,
+		"ValIndex":            block.ValidatorIndex,
+		"BuilderIndex":        uint64(bid.BuilderIndex),
+		"BidValueWei":         utils.GweiToWei(uint64(bid.Value)),
+		"ExecutionPaymentWei": utils.GweiToWei(uint64(bid.ExecutionPayment)),
+		"PromisedWei":         promisedWei,
+		"ReceivedWei":         block.Reward,
+		"Type":                "UnderpaidBid",
+	}).Warn("[Reward] Bid naming the pool brought it less than it promised, the proposal stays good")
 }
 
 // Total amount of the builder payments credited but not in the pool yet

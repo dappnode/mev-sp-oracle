@@ -20,6 +20,18 @@ var (
 		},
 	)
 
+	// How many slots the oracle has left to process, 0 when it is in sync. From
+	// Gloas on a slot is processed about one epoch after it is finalized, so
+	// DistanceFromFinalizedSlot above no longer gets back to 0: alert on this
+	// one instead. Same number as oracle_sync_distance_slots in the API
+	DistanceFromSettledSlot = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "oracle",
+			Name:      "distance_from_settled_slot",
+			Help:      "Distance from the latest slot the oracle can process in slots, 0 when in sync",
+		},
+	)
+
 	LatestProcessedSlot = promauto.NewGauge(
 		prometheus.GaugeOpts{
 			Namespace: "oracle",
@@ -45,21 +57,12 @@ var (
 		},
 	)
 
-	// Should stay at zero: they count as pool assets until they arrive, see
-	// the README
-	LateBuilderPayments = promauto.NewGauge(
-		prometheus.GaugeOpts{
+	// Each one deserves a look, see the README
+	UnderpaidBids = promauto.NewCounter(
+		prometheus.CounterOpts{
 			Namespace: "oracle",
-			Name:      "late_builder_payments",
-			Help:      "Builder payments to the pool credited more than 4 epochs ago that have not reached it yet",
-		},
-	)
-
-	LateBuilderPaymentsWei = promauto.NewGauge(
-		prometheus.GaugeOpts{
-			Namespace: "oracle",
-			Name:      "late_builder_payments_wei",
-			Help:      "Total amount in wei of the builder payments counted by oracle_late_builder_payments",
+			Name:      "underpaid_bids_total",
+			Help:      "Good proposals whose bid named the pool and brought it less than the bid promised, or nothing",
 		},
 	)
 

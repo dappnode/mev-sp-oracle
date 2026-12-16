@@ -306,3 +306,63 @@ func Test_IsIncludedBidPaid(t *testing.T) {
 		})
 	}
 }
+
+// Whether the total active balance is needed at all to tell if a withheld bid
+// is paid: not when its payment was cancelled or got no vote
+func Test_WithheldBidCanBePaid(t *testing.T) {
+	slot := testGloasSlot + 5
+	proposer := phase0.ValidatorIndex(1000)
+	bid := gloasBid(slot, 42, 48_200_000, testPoolAddress, 0xaa, 0xbb)
+
+	paymentWithWeight := func(weight phase0.Gwei) *gloas.BuilderPendingPayment {
+		return &gloas.BuilderPendingPayment{
+			Weight:        weight,
+			ProposerIndex: proposer,
+			Withdrawal: &gloas.BuilderPendingWithdrawal{
+				FeeRecipient: bid.FeeRecipient,
+				Amount:       bid.Value,
+				BuilderIndex: bid.BuilderIndex,
+			},
+		}
+	}
+
+	tests := []struct {
+		name      string
+		payments  []*gloas.BuilderPendingPayment
+		canBePaid bool
+		err       string
+	}{
+		{"no vote", pendingPaymentsWith(slot, paymentWithWeight(0)), false, ""},
+		{"one vote", pendingPaymentsWith(slot, paymentWithWeight(32*ethInGwei)), true, ""},
+		// Slashing the proposer empties its pending payments
+		{"cancelled payment", pendingPaymentsWith(slot, &gloas.BuilderPendingPayment{
+			Weight: 32 * ethInGwei, Withdrawal: &gloas.BuilderPendingWithdrawal{}}), false, ""},
+		{"no withdrawal", pendingPaymentsWith(slot, &gloas.BuilderPendingPayment{Weight: 32 * ethInGwei}), false, ""},
+		{"other builder", pendingPaymentsWith(slot, func() *gloas.BuilderPendingPayment {
+			p := paymentWithWeight(0)
+			p.Withdrawal.BuilderIndex = 43
+			return p
+		}()), false, "does not match its bid"},
+		{"not a full vector", pendingPaymentsWith(slot, paymentWithWeight(0))[:32], false, "expected 64"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			canBePaid, err := withheldBidCanBePaid(bid, proposer, tt.payments)
+			if tt.err != "" {
+				require.ErrorContains(t, err, tt.err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.canBePaid, canBePaid)
+		})
+	}
+
+	// Skipping the balance never changes the verdict: whatever the total active
+	// balance, a payment that cannot be paid is not paid
+	for _, totalActive := range []phase0.Gwei{0, 32 * ethInGwei, 38_400_000 * ethInGwei} {
+		paid, err := isWithheldBidPaid(bid, proposer, pendingPaymentsWith(slot, paymentWithWeight(0)), totalActive)
+		require.NoError(t, err)
+		require.False(t, paid)
+	}
+}

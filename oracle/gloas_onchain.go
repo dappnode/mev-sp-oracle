@@ -158,6 +158,12 @@ func (o *Onchain) IsWithheldBidPaid(fullBlock *FullBlock, opts ...retry.Option) 
 	if err != nil {
 		return false, err
 	}
+	// The total active balance is heavy to fetch, skip it when the answer does
+	// not depend on it
+	canBePaid, err := withheldBidCanBePaid(fullBlock.GetExecutionPayloadBid(), fullBlock.GetProposerIndex(), pendingPayments)
+	if err != nil || !canBePaid {
+		return false, err
+	}
 	totalActiveBalance, err := o.GetTotalActiveBalance(stateID, opts...)
 	if err != nil {
 		return false, err
